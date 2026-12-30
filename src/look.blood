@@ -1,0 +1,47 @@
+/// Colours and text styles. The blue and the gold were checked with a colour-blindness
+/// validator against the background; everything that needs no attention is grey.
+namespace monitor
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn ground() -> ui.Color { rgb(0x120c0f) }
+pub fn band_fill() -> ui.Color { rgb(0x1a1216) }
+pub fn part_fill() -> ui.Color { rgb(0x241a1f) }
+pub fn line() -> ui.Color { rgb(0x3d2d34) }
+pub fn panel() -> ui.Color { rgb(0x171013) }
+pub fn raised() -> ui.Color { rgb(0x2a1e23) }
+pub fn ink() -> ui.Color { rgb(0xf3ecee) }
+pub fn muted() -> ui.Color { rgb(0xb8abb0) }
+pub fn faint() -> ui.Color { rgb(0x8d7f85) }
+
+/// Text styles, by size and weight.
+fn words_style<M>(mut v: ui.View<M>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+}
+
+pub fn title_style<M>(mut v: ui.View<M>) -> ui.StyleId { words_style(mut v, 17.0, ui.FACE_SEMIBOLD, ink()) }
+pub fn head_style<M>(mut v: ui.View<M>) -> ui.StyleId { words_style(mut v, 11.5, ui.FACE_SEMIBOLD, muted()) }
+pub fn body_style<M>(mut v: ui.View<M>) -> ui.StyleId { words_style(mut v, 12.5, ui.FACE_REGULAR, ink()) }
+pub fn soft_style<M>(mut v: ui.View<M>) -> ui.StyleId { words_style(mut v, 12.0, ui.FACE_REGULAR, muted()) }
+pub fn tiny_style<M>(mut v: ui.View<M>) -> ui.StyleId { words_style(mut v, 11.0, ui.FACE_REGULAR, faint()) }
+
+/// 1234567 as "1,234,567".
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Cuts a long text to `max` characters, with an ellipsis.
+pub fn clip_text(text: str, max: u64) -> str {
+    let n: u64 = 0
+    for (at, _) in text.char_indices() {
+        if n + 1 >= max && at < text.len() && text.len() > max { return "${text[0..at]}…" }
+        n += 1
+    }
+    text.clone()
+}

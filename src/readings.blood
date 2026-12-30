@@ -1,0 +1,367 @@
+/// What the network does at this moment, as plain numbers, and how to read them from Grafana.
+/// One function for each source; `feed.blood` decides when to call them.
+namespace monitor
+
+/// Requests from a gateway to a service.
+@derive(std.Json, Show)
+pub struct Route {
+    gateway: str, service: str
+    hits: f64
+    /// The part of `hits` that the service answered with a 5xx code.
+    bad: f64
+    /// Bits per second to the caller, and from the caller.
+    out_bps: f64, in_bps: f64
+}
+
+/// One public hostname, as the access log of a gateway counts it.
+@derive(std.Json, Show)
+pub struct Site { gateway: str, host: str, hits: f64, bps: f64 }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum DoorKind { Network, App, Classic, Cdn, Nat }
+
+/// A load balancer, a CloudFront distribution or a NAT gateway, as CloudWatch counts it.
+@derive(std.Json, Show)
+pub struct Door {
+    kind: DoorKind, name: str
+    /// Requests per second. Zero for a door that only counts connections.
+    hits: f64
+    /// Bits per second. For NAT and CloudFront this is the way out to the Internet, and `in_bps` the way in.
+    bps: f64, in_bps: f64
+    /// New connections per second, and open connections.
+    conns: f64, open: f64
+    /// Share of the requests that failed, from 0 to 1.
+    bad: f64
+}
+
+/// Messages between one service and one Kafka topic.
+@derive(std.Json, Show)
+pub struct Lane {
+    service: str, topic: str
+    /// The service writes to the topic, or reads from it.
+    writes: bool
+    rate: f64
+    /// Mean size of a message in bytes before compression, as the writer counts it. Zero when unknown.
+    size: f64 = 0.0
+    /// Bits per second on the wire, where they are measured. Zero elsewhere.
+    wire_bps: f64 = 0.0
+}
+
+/// The brokers of one Kafka cluster together.
+@derive(std.Json, Show)
+pub struct Cluster { zone: str, brokers: u64, in_bps: f64, out_bps: f64 }
+
+/// What a Flink job writes into one Iceberg table, a database, or its checkpoints.
+@derive(std.Json, Show)
+pub struct Deposit {
+    service: str, to: DepositKind
+    /// The table or the database. Empty for checkpoints.
+    name: str
+    /// Rows per second, and bits per second. Zero where nothing counts them.
+    rate: f64, bps: f64
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum DepositKind { Table, Database, Checkpoint }
+
+/// What an S3 bucket holds. S3 counts this once a day.
+@derive(std.Json, Show)
+pub struct Bucket { name: str, bytes: f64, objects: f64, grows: f64 }
+
+/// The network traffic of all pods of one service.
+@derive(std.Json, Show)
+pub struct PodTraffic { service: str, in_bps: f64, out_bps: f64 }
+
+@derive(std.Json)
+pub struct Readings {
+    routes: Vec<Route> = []
+    sites: Vec<Site> = []
+    doors: Vec<Door> = []
+    lanes: Vec<Lane> = []
+    /// Lanes from other places than the services' own counters: the Flink jobs and plain Kafka producers.
+    side_lanes: Vec<Lane> = []
+    /// Bytes on the wire for each byte of a message, as the Flink jobs measure it. Zero until then.
+    squeeze: f64 = 0.0
+    clusters: Vec<Cluster> = []
+    deposits: Vec<Deposit> = []
+    buckets: Vec<Bucket> = []
+    pods: Vec<PodTraffic> = []
+    /// What is missing from `lanes`, in words for the screen.
+    gaps: Vec<str> = []
+}
+
+/// The way through Grafana to one of its data sources.
+fn via(uid: str) -> str { "/api/datasources/proxy/uid/$uid" }
+
+const CLOUDWATCH: str = "/api/ds/query"
+
+@derive(std.Json)
+struct Sample { metric: Map<str, str>, value: Vec<std.json.Value> }
+@derive(std.Json)
+struct SampleSet { result: Vec<Sample> }
+@derive(std.Json)
+struct Samples { data: SampleSet }
+
+fn unreadable(what: str, e: std.json.Bad) -> Refused { Refused { why: "$what sent an answer this app cannot read: $e" } }
+
+/// The samples of a Mimir or Loki answer, each with its labels. Leaves out what is not a number.
+fn samples_in(text: str, what: str) -> Vec<(Map<str, str>, f64)> fails { Refused } {
+    let all = try { std.json.decode<Samples>(text)? } catch { e => fail unreadable(what, e) }
+    let out: Vec<(Map<str, str>, f64)> = []
+    for s in all.data.result {
+        if s.value.len() < 2 { continue }
+        let value = (try std.num.parse_f64(s.value[1].as_str() ?? "")).ok() ?? continue
+        if std.f64.is_finite(value) { out.push((s.metric.clone(), value)) }
+    }
+    out
+}
+
+fn mimir(p: Place, query: str) -> Vec<(Map<str, str>, f64)> needs { Grafana } fails { Refused } {
+    samples_in(Grafana.post_form("${via(p.mimir)}/api/v1/query", "query=${url_text(query)}", PATIENCE_S)?, "Mimir")?
+}
+
+fn label(of: Map<str, str>, key: str) -> str { of.get_cloned_str(key) ?? "" }
+
+/// The gateway of a workload: "web" for "web-gateway-blue". Blue and green are one.
+fn gateway_of(workload: str) -> str {
+    match (try workload.split_once("-gateway-")).ok() { .Some(pair) => pair.before.clone(), .None => workload.clone() }
+}
+
+/// "orders-api-3.shop.svc.cluster.local", "orders-api-default-1b" and "orders-api" are all
+/// pieces of one service.
+pub fn service_of(name: str) -> str {
+    let base = match (try name.split_once(".")).ok() { .Some(pair) => pair.before.clone(), .None => name.clone() }
+    loop {
+        let cut = base.len()
+        for i in 0..base.len() { if base[i..i + 1] == "-" { cut = i } }
+        if cut == base.len() { return base }
+        let tail = base[cut + 1..base.len()].clone()
+        let zone = tail.len() == 2 && is_digit(tail.byte(0)) && !is_digit(tail.byte(1))
+        if tail != "default" && !zone && !all_digits(tail) { return base }
+        base = base[0..cut].clone()
+    }
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if !is_digit(text.byte(i)) { return false } }
+    text != ""
+}
+
+/// Requests and bytes from each gateway to each service, and the pods' own traffic.
+pub fn read_routes(p: Place, mut r: Readings) needs { Grafana } fails { Refused } {
+    let hits = mimir(p, "sum by (source_workload,destination_service,response_code)(rate(istio_requests_total{reporter=\"source\"}[2m]))")?
+    let sent = mimir(p, "sum by (source_workload,destination_service)(rate(istio_response_bytes_sum{reporter=\"source\"}[2m]))*8")?
+    let got = mimir(p, "sum by (source_workload,destination_service)(rate(istio_request_bytes_sum{reporter=\"source\"}[2m]))*8")?
+    let routes: Vec<Route> = []
+    for (of, n) in hits {
+        let i = route_at(mut routes, of)
+        routes[i].hits += n
+        if label(of, "response_code").starts_with("5") { routes[i].bad += n }
+    }
+    for (of, n) in sent {
+        let i = route_at(mut routes, of)
+        routes[i].out_bps += n
+    }
+    for (of, n) in got {
+        let i = route_at(mut routes, of)
+        routes[i].in_bps += n
+    }
+    r.routes = move routes
+}
+
+fn route_at(mut routes: Vec<Route>, of: Map<str, str>) -> u64 {
+    let gateway = gateway_of(label(of, "source_workload"))
+    let service = label(of, "destination_service")
+    for i in 0..routes.len() { if routes[i].gateway == gateway && routes[i].service == service { return i } }
+    routes.push(Route { gateway, service, hits: 0.0, bad: 0.0, out_bps: 0.0, in_bps: 0.0 })
+    routes.len() - 1
+}
+
+pub fn read_pods(p: Place, mut r: Readings) needs { Grafana } fails { Refused } {
+    let pods: Vec<PodTraffic> = []
+    for (name, inward) in [("receive", true), ("transmit", false)] {
+        for (of, n) in mimir(p, "sum by (pod)(rate(container_network_${name}_bytes_total{namespace=\"${p.kube_namespace}\"}[2m]))*8")? {
+            let service = service_of(pod_owner(label(of, "pod")))
+            let at = pods.len()
+            for i in 0..pods.len() { if pods[i].service == service { at = i } }
+            if at == pods.len() { pods.push(PodTraffic { service, in_bps: 0.0, out_bps: 0.0 }) }
+            if inward { pods[at].in_bps += n } else { pods[at].out_bps += n }
+        }
+    }
+    r.pods = move pods
+}
+
+/// The workload of a pod: "basket-api" for "basket-api-5c7d9f6b8-x2x4z" of a Deployment, for
+/// "basket-api-0" of a StatefulSet and for "basket-api-x2x4z" of a DaemonSet.
+fn pod_owner(pod: str) -> str {
+    let words = [w.clone() for w in pod.split("-")]
+    let n = words.len()
+    let own: u64 = if n > 2 && !all_digits(words[n - 1]) && is_template_hash(words[n - 2]) { 2 } else { 1 }
+    if n <= own { return pod.clone() }
+    std.text.join([words[i].clone() for i in 0..n - own], "-")
+}
+
+/// Whether Kubernetes made this word for a Deployment. It uses no vowels and no 0, 1 or 3, so that
+/// it never makes a real word.
+fn is_template_hash(word: str) -> bool {
+    if word.len() < 6 || word.len() > 10 { return false }
+    for i in 0..word.len() { if !"bcdfghjklmnpqrstvwxz2456789".contains(word[i..i + 1]) { return false } }
+    true
+}
+
+const OPERATOR: str = "flink_taskmanager_job_task_operator"
+const FLINK: str = "${OPERATOR}_KafkaSourceReader"
+/// The reader of a job that follows many topics.
+const FLINK_MANY: str = "${OPERATOR}_DynamicKafkaSource_kafkaCluster_KafkaSourceReader"
+
+/// The query for how fast an offset grows. An offset is no counter: a job that starts again goes
+/// back a little, and `rate` would take that for a start from 0 and add the whole offset. It is -1
+/// until the first message, and the series of a reader that ended does not count.
+fn read_since(offset: str) -> str { "(clamp_min(deriv(($offset>=0)[5m:1m]),0) and $offset>=0)" }
+
+/// What the Flink jobs read from Kafka, and what plain Kafka producers write to it.
+pub fn read_side_lanes(p: Place, mut r: Readings) needs { Grafana } fails { Refused } {
+    let lanes: Vec<Lane> = []
+    let records = by_job(p, "records_consumed_rate")?
+    let payload = by_job(p, "bytes_consumed_rate")?
+    let wire = by_job(p, "incoming_byte_rate")?
+    let all_payload: f64 = 0.0
+    let all_wire: f64 = 0.0
+    let weighed = Set.new<str>()
+    for (of, n) in mimir(p, "sum by (job_name,topic)(${read_since("${FLINK}_topic_partition_currentOffset")})")? {
+        if n <= 0.0 { continue }
+        let job = label(of, "job_name")
+        let taken = records.get_cloned_str(job) ?? 0.0
+        let each = if taken > 0.0 { (wire.get_cloned_str(job) ?? 0.0) * 8.0 / taken } else { 0.0 }
+        lanes.push(Lane { service: p.job(job), topic: label(of, "topic"), writes: false, rate: n, wire_bps: n * each })
+        // A quiet job's connection carries mostly polls, which would hide what compression does.
+        if taken > 100.0 && weighed.insert(job.clone()) {
+            all_payload += payload.get_cloned_str(job) ?? 0.0
+            all_wire += wire.get_cloned_str(job) ?? 0.0
+        }
+    }
+    // Such a job can have very many topics, so Mimir adds them up by what stands before a long
+    // number, as `topic_family` does.
+    let many = "label_replace(${read_since("${FLINK_MANY}_topic_partition_committedOffset")},\"family\",\"$$1\",\"topic\",\"(.*)\")"
+    for (of, n) in mimir(p, "sum by (job_name,family)(label_replace($many,\"family\",\"$${1}_*\",\"topic\",\"([a-z_]*[a-z])_[0-9][^_]{7,}.*\"))")? {
+        if n <= 0.0 { continue }
+        lanes.push(Lane { service: p.job(label(of, "job_name")), topic: label(of, "family"), writes: false, rate: n })
+    }
+    if all_payload > 0.0 { r.squeeze = all_wire / all_payload }
+    // More than one collector can report the same producer, so the larger one counts, not the sum.
+    let sizes = Map.new<str, f64>()
+    for (of, n) in mimir(p, "sum by (topic)(max by (topic,client_id)(kafka_producer_topic_byte_rate))*8")? { sizes.insert(label(of, "topic"), n) }
+    for (of, n) in mimir(p, "sum by (topic)(max by (topic,client_id)(kafka_producer_topic_record_send_rate))")? {
+        let topic = label(of, "topic")
+        lanes.push(Lane { service: p.producer.clone(), topic, writes: true, rate: n, wire_bps: sizes.get_cloned_str(topic) ?? 0.0 })
+    }
+    r.side_lanes = move lanes
+    r.deposits = read_deposits(p)?
+}
+
+/// What the Flink jobs write: rows and bytes committed to each Iceberg table, rows written to a
+/// database, and checkpoints. A job commits every few minutes, so the rates look back further.
+fn read_deposits(p: Place) -> Vec<Deposit> needs { Grafana } fails { Refused } {
+    let out: Vec<Deposit> = []
+    let files = "${OPERATOR}_IcebergFilesCommitter_table_committedDataFiles"
+    let bytes: Map<str, f64> = Map.new()
+    for (of, n) in mimir(p, "sum by (job_name,table)(rate(${files}ByteCount[15m]))*8")? { bytes.insert("${label(of, "job_name")} ${label(of, "table")}", n) }
+    for (of, n) in mimir(p, "sum by (job_name,table)(rate(${files}RecordCount[15m]))")? {
+        let job = label(of, "job_name")
+        let table = label(of, "table")
+        out.push(Deposit { service: p.job(job), to: .Table, name: table, rate: n, bps: bytes.get_cloned_str("$job $table") ?? 0.0 })
+    }
+    for d in p.databases {
+        for (of, n) in mimir(p, "sum by (job_name)(rate(${d.counter}[5m]))")? { out.push(Deposit { service: p.job(label(of, "job_name")), to: .Database, name: d.name.clone(), rate: n, bps: 0.0 }) }
+    }
+    if p.checkpoints is .Some(_) {
+        let head = "flink_jobmanager_job"
+        for (of, n) in mimir(p, "sum by (job_name)(rate(${head}_numberOfCompletedCheckpoints[15m]))*on(job_name)max by (job_name)(${head}_lastCheckpointSize)*8")? {
+            out.push(Deposit { service: p.job(label(of, "job_name")), to: .Checkpoint, name: "", rate: 0.0, bps: n })
+        }
+    }
+    out
+}
+
+fn by_job(p: Place, what: str) -> Map<str, f64> needs { Grafana } fails { Refused } {
+    let out: Map<str, f64> = Map.new()
+    for (of, n) in mimir(p, "sum by (job_name)(${FLINK}_KafkaConsumer_$what)")? { out.insert(label(of, "job_name"), n) }
+    out
+}
+
+@derive(std.Json)
+struct Choice { value: str }
+
+/// The addresses of the brokers in each group. They change only when a broker is replaced.
+pub fn read_brokers(p: Place) -> Vec<Vec<str>> needs { Grafana } fails { Refused } {
+    let out: Vec<Vec<str>> = []
+    for group in p.brokers {
+        let filters = url_text("{\"tag:Name\":[\"${group.tag}\"],\"instance-state-name\":[\"running\"]}")
+        let text = Grafana.ask("/api/datasources/uid/${p.cloudwatch}/resources/ec2-instance-attribute?region=${p.aws_region}&attributeName=PrivateIpAddress&filters=$filters")?
+        let found = try { std.json.decode<Vec<Choice>>(text)? } catch { e => fail unreadable("the list of brokers", e) }
+        out.push([c.value.clone() for c in found])
+    }
+    out
+}
+
+pub fn read_clusters(p: Place, mut r: Readings, brokers: Vec<Vec<str>>) needs { Grafana } fails { Refused } {
+    let clusters: Vec<Cluster> = []
+    for i in 0..brokers.len() {
+        if brokers[i].is_empty() { continue }
+        let c = Cluster { zone: p.brokers[i].zone.clone(), brokers: brokers[i].len(), in_bps: 0.0, out_bps: 0.0 }
+        // Netdata calls this chart kilobits, but the counter holds bytes: CloudWatch agrees with bytes.
+        let hosts = std.text.join([ip.replace(".", "\\\\.") for ip in brokers[i]], "|")
+        for (of, n) in mimir(p, "sum by (dimension)(rate(netdata_net_net_total{interface_type=\"real\",instance=~\"($hosts)(:[0-9]+)?\"}[3m]))*8")? {
+            match label(of, "dimension") { "received" => { c.in_bps = n.abs() }, "sent" => { c.out_bps = n.abs() }, _ => {} }
+        }
+        clusters.push(c)
+    }
+    r.clusters = move clusters
+}
+
+/// The busiest hostnames of each group. A busy one can have small answers, so the list of volumes
+/// is longer, to have it too.
+const TOP_SITES: u64 = 40
+const TOP_VOLUMES: u64 = 400
+
+/// Hostnames that get the most requests at each gateway. Loki adds the log lines up; no line of a
+/// log ever leaves it, because the lines hold personal data.
+pub fn read_sites(p: Place, mut r: Readings) needs { Grafana, std.sys.Clock } fails { Refused } {
+    let at = std.time.wall_ns() / 1_000_000_000 - 60
+    let sites: Vec<Site> = []
+    // A gateway with a station for the rest has many hostnames, so it gets a question of its own.
+    let groups = [g.name.clone() for g in p.gateways if g.rest != ""]
+    let others = [g.name.clone() for g in p.gateways if g.rest == ""]
+    if !others.is_empty() { groups.push(std.text.join(others, "|")) }
+    for components in groups {
+        let lines = "{${p.access_log}, component=~\"$components\"} | json host=\"host\", bytes_sent=\"bytes_sent\" | __error__=\"\""
+        for (of, n) in loki(p, "topk($TOP_SITES, sum by (component, host)(rate($lines [1m])))", at)? {
+            let i = site_at(mut sites, of)
+            if i != NO_SITE { sites[i].hits += n }
+        }
+        for (of, n) in loki(p, "topk($TOP_VOLUMES, sum by (component, host)(rate($lines | unwrap bytes_sent [1m])))", at)? {
+            let i = site_at(mut sites, of)
+            if i != NO_SITE { sites[i].bps += n * 8.0 }
+        }
+    }
+    r.sites = [s.clone() for s in sites if s.hits > 0.0]
+}
+
+fn loki(p: Place, query: str, at: i64) -> Vec<(Map<str, str>, f64)> needs { Grafana } fails { Refused } {
+    samples_in(Grafana.ask("${via(p.loki)}/loki/api/v1/query?query=${url_text(query)}&time=$at")?, "Loki")?
+}
+
+const NO_SITE: u64 = 0xffff_ffff
+
+/// The place of a hostname, or `NO_SITE` for a health check, which calls an address without a name.
+fn site_at(mut sites: Vec<Site>, of: Map<str, str>) -> u64 {
+    let raw = label(of, "host")
+    let host = match (try raw.split_once(":")).ok() { .Some(pair) => pair.before.clone(), .None => raw }
+    if host == "" || all_digits(host.replace(".", "")) { return NO_SITE }
+    let gateway = label(of, "component")
+    for i in 0..sites.len() { if sites[i].gateway == gateway && sites[i].host == host { return i } }
+    sites.push(Site { gateway, host, hits: 0.0, bps: 0.0 })
+    sites.len() - 1
+}

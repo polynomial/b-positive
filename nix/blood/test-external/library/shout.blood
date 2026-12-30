@@ -1,0 +1,5 @@
+namespace shout
+
+pub extern service Shout {
+    fn upper(c: i32) -> i32 = "shout_upper"
+}

@@ -1,0 +1,125 @@
+/// Starts the app. `USAGE` lists the ways to do that.
+namespace monitor
+
+const USAGE: str = "The traffic of a network, live from Grafana.
+
+  --place FILE        the settings file of the network (default: place.json)
+  --demo              an invented network from demo/, without asking anything
+  --env FILE          a file with a GRAFANA_TOKEN= line
+  --probe             read everything once and print it as text
+  --keep FILE         with --probe: save the readings too
+  --shot FILE [STEP]  draw one picture into a PNG file, without a window
+"
+
+const START_W: f32 = 1500.0
+const START_H: f32 = 860.0
+/// Longest wait of the window for the next event, the same as in `ui.run`.
+const POLL_MS: u64 = 16
+
+struct Args { place: str = "", env_file: str = "", shot: str = "", keep: str = "", probe: bool = false, demo: bool = false, help: bool = false, steps: Vec<str> = [] }
+
+fn read_args(words: Vec<str>) -> Args {
+    let args = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        let used: u64 = 2
+        match words[i] {
+            "--place" => { args.place = next }
+            "--env" => { args.env_file = next }
+            "--keep" => { args.keep = next }
+            "--shot" => { args.shot = next }
+            _ => {
+                used = 1
+                match words[i] {
+                    "--probe" => { args.probe = true }
+                    "--demo" => { args.demo = true }
+                    "--help" | "-h" => { args.help = true }
+                    _ => { args.steps.push(words[i].clone()) }
+                }
+            }
+        }
+        i += used
+    }
+    // Only a picture takes steps.
+    if args.shot == "" && !args.steps.is_empty() { args.help = true }
+    if args.place == "" { args.place = if args.demo { "demo/place.json" } else { "place.json" } }
+    args
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args = read_args(std.os.args())
+        if args.help {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let place = try { read_place(args.place)? } catch { BadPlace { file, why } => {
+            std.sys.Stdio.eprintln("The settings file $file cannot be used: $why")
+            std.sys.Stdio.eprintln("To look at an invented network instead: --demo")
+            return 1
+        } }
+        let live = args.probe || (!args.demo && args.shot == "")
+        if live && place.asks().is_empty() {
+            std.sys.Stdio.eprintln("${args.place} names no data source of Grafana: mimir, loki, cloudwatch or graphite")
+            return 1
+        }
+        if live && unsafe_address(place.grafana) is .Some(why) {
+            std.sys.Stdio.eprintln("${args.place}: $why")
+            return 1
+        }
+        if live && place.counters.fault() is .Some(why) {
+            std.sys.Stdio.eprintln("${args.place}: $why")
+            return 1
+        }
+        if args.probe { return probe(place, args.env_file, args.keep) }
+        let app = App.new(place.clone())
+        app.demo = args.demo
+        let first = Board {}
+        if args.demo {
+            let .Some(readings) = read_readings("demo/readings.json") else {
+                std.sys.Stdio.eprintln("demo/readings.json is not here or not readable")
+                return 1
+            }
+            first = just_read(move readings)
+        }
+        if args.shot != "" {
+            if args.demo { app.take(move first) }
+            return provide { ui.WindowHost } { shoot(move app, args.shot, args.steps) }
+        }
+        let board = std.sync.Shared.new_mutex<Board>(move first)
+        // Without a token nothing is asked.
+        let token = if args.demo { "" } else {
+            try { find_token(place.token_places(args.env_file))? } catch { Refused { why } => {
+                app.live.trouble = why
+                ""
+            } }
+        }
+        // The questions run on their own thread, so a slow answer never stops the window.
+        let thread = std.sys.Thread.spawn(Errand { board: board.share(), token, place: move place }, { move e => run_errand(move e) })
+        if thread is .Err(_) { app.live.trouble = "The thread that asks Grafana did not start" }
+        let code = provide { BoardNews(board), ui.WindowHost } {
+            let sh = ui.Window.open(START_W, START_H, app.place.title, DARK, ui.SurfaceMode.Standard {})
+            if sh.is_open() {
+                let scene = ui.Scene.new<Msg>(START_W, START_H)
+                // The first picture orders the next one, and so on.
+                ui.dispatch_with(mut scene, mut app, .Frame, draw, { mut s, move m, move c => on_window(mut s, move m, move c) })
+                sh.run_with(mut scene, mut app, POLL_MS, draw, { mut s, move m, move c => on_window(mut s, move m, move c) })
+                sh.close()
+                0u8
+            } else { 2 }
+        }
+        // The thread stops after the question that it is asking now.
+        board.with_mutex({ mut b => b.closing = true })
+        match move thread {
+            .Ok(t) => { std.sys.Thread.join(move t) }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let Errand { board: extra, .. } = move arg
+                std.sync.Shared.release_mutex(move extra)
+            }
+        }
+        std.sync.Shared.release_mutex(move board)
+        code
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "program"
+    entry: "program.main"
+    deps: [Dep { name: "shout", source: .Git { url: "@library@", branch: "main" }, allow_ffi: true }]
+}

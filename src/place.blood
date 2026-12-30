@@ -1,0 +1,147 @@
+/// The settings file that describes one company's network: which Grafana to ask, and the names of
+/// the things that no metric explains. Everything else in this app works for any network.
+namespace monitor
+
+/// An Istio gateway with the public load balancer in front of it.
+@derive(std.Json)
+pub struct Gateway {
+    /// The workload's name in Istio, up to "-gateway-" when it has that. The label `component` of
+    /// the access log has to say the same.
+    name: str
+    /// A piece of the load balancer's name in AWS that no other one has.
+    balancer: str
+    note: str
+    /// How many of its hostnames get a station of their own.
+    named: u64 = 2
+    /// The name of the station for all its other hostnames. Without one they are not drawn.
+    rest: str = ""
+    /// What one of its hostnames is, in a few words.
+    site: str = "Public endpoint"
+    /// The id of the CloudFront distribution that calls it, if people do not call it themselves.
+    cdn: str = ""
+}
+
+@derive(std.Json)
+pub struct Cdn {
+    id: str, name: str, note: str
+    /// The hostname in the gateway's access log for its requests, if it stands before a gateway.
+    origin: str = ""
+}
+
+/// A public load balancer that has a hostname but no gateway behind it.
+@derive(std.Json)
+pub struct SideDoor { piece: str, host: str, name: str, note: str }
+
+/// A load balancer inside the network, by a piece of its name in AWS.
+@derive(std.Json)
+pub struct InnerDoor {
+    piece: str, name: str, note: str
+    /// Kafka clients call it, so it stands below the topics.
+    kafka: bool = false
+}
+
+/// A service that a gateway reaches through a classic load balancer of its own.
+@derive(std.Json)
+pub struct Front { service: str, balancer: str, name: str, note: str }
+
+/// The brokers of one Kafka cluster: the EC2 `Name` tag finds them.
+@derive(std.Json)
+pub struct BrokerGroup { zone: str, tag: str }
+
+/// The Kafka counters that services keep in Graphite. Each is the path of a counter, with SERVICE
+/// and TOPIC in place of the names, and CLASS where the path tells apart the classes that write. An
+/// empty one is not asked. A topic is one word between two dots.
+@derive(std.Json)
+pub struct Counters {
+    /// Messages sent. This and `read` only ever grow; the app works out the rate.
+    sent: str = ""
+    /// Mean bytes of a sent message before compression. Without it, topics have no bits per second.
+    sizes: str = ""
+    /// Messages read.
+    read: str = ""
+    /// Services that write to very many numbered topics. Graphite cannot go through those
+    /// counters in time, so the app asks only for the topics that they share with others.
+    many_topics: Vec<str> = []
+}
+
+/// The S3 bucket that holds the Iceberg tables whose names begin with `tables`.
+@derive(std.Json)
+pub struct Store { tables: str, bucket: str, name: str, note: str }
+
+/// A database that a Flink job writes to, and the counter of the rows it writes.
+@derive(std.Json)
+pub struct Database { name: str, note: str, counter: str }
+
+@derive(std.Json)
+pub struct Place {
+    title: str
+    /// The address of Grafana, without a slash at the end.
+    grafana: str
+    /// Files that may hold a `GRAFANA_TOKEN=` line, for when the environment has none.
+    token_files: Vec<str> = []
+    aws_region: str = "us-east-1"
+    /// The uid of each data source in Grafana. An empty one is not asked.
+    mimir: str = "", loki: str = "", cloudwatch: str = "", graphite: str = ""
+    /// The labels that find the gateways' access log in Loki. A line is JSON with `host` and `bytes_sent`.
+    access_log: str = "container=\"istio-proxy\""
+    gateways: Vec<Gateway> = []
+    cdns: Vec<Cdn> = []
+    side_doors: Vec<SideDoor> = []
+    fronts: Vec<Front> = []
+    inner_doors: Vec<InnerDoor> = []
+    /// The Kubernetes namespace of the services.
+    kube_namespace: str = "default"
+    counters: Counters = Counters {}
+    /// The service behind the plain Kafka producer metrics in Mimir.
+    producer: str = "Kafka producer"
+    brokers: Vec<BrokerGroup> = []
+    /// What the names of all Flink jobs end with, to leave it out.
+    job_suffix: str = ""
+    stores: Vec<Store> = []
+    /// The bucket for the checkpoints of the Flink jobs.
+    checkpoints: Option<Store> = .None
+    databases: Vec<Database> = []
+}
+
+/// A settings file that cannot be used, and why.
+@derive(Show)
+pub struct BadPlace { file: str, why: str }
+
+pub fn read_place(file: str) -> Place needs { std.sys.Fs } fails { BadPlace } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } => fail BadPlace { file: file.clone(), why: "it cannot be read" }
+        std.Malformed { .. } => fail BadPlace { file: file.clone(), why: "it is not text" }
+    }
+    try { std.json.decode<Place>(text)? } catch { e => fail BadPlace { file: file.clone(), why: "$e" } }
+}
+
+/// Whether this network has what a source reads.
+pub fn Place.has(p: Place, s: Source) -> bool {
+    match s {
+        .Gateways | .Pods | .Lake => p.mimir != ""
+        .Doors => p.cloudwatch != ""
+        .Sites => p.loki != ""
+        .Topics => p.graphite != "" && (p.counters.sent != "" || p.counters.read != "")
+        .Brokers => p.mimir != "" && p.cloudwatch != "" && !p.brokers.is_empty()
+        .Buckets => p.cloudwatch != "" && !p.buckets().is_empty()
+    }
+}
+
+/// The sources to ask, in the order of the questions.
+pub fn Place.asks(p: Place) -> Vec<Source> { [s for s in sources() if p.has(s)] }
+
+/// The names of all buckets with a station.
+pub fn Place.buckets(p: Place) -> Vec<str> {
+    let out: Vec<str> = [s.bucket.clone() for s in p.stores]
+    if p.checkpoints is .Some(c) { out.push(c.bucket.clone()) }
+    out
+}
+
+/// A Flink job as a reader: "flink: Basket Totals" for "Basket_Totals_Job" when `job_suffix` is "_Job".
+pub fn Place.job(p: Place, job: str) -> str {
+    let short = (try std.text.strip_suffix(job, p.job_suffix)).ok() ?? job
+    "flink: ${short.replace("_", " ")}"
+}
+
+/// The files to look for a token in: the one from the command line, or those of the settings.
+pub fn Place.token_places(p: Place, given: str) -> Vec<str> { if given != "" { [given.clone()] } else { p.token_files.clone() } }

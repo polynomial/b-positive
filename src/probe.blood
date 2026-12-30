@@ -1,0 +1,33 @@
+/// `--probe` prints the network as text, to compare it with Grafana by hand, and
+/// `--keep` saves the readings, so that `--shot` can draw them again without asking Grafana.
+/// When a source did not answer, it ends with 1 and saves nothing, because a picture could not show
+/// that numbers are missing.
+namespace monitor
+
+fn probe(p: Place, env_file: str, keep: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let token = try { find_token(p.token_places(env_file))? } catch { Refused { why } => {
+        std.sys.Stdio.eprintln(why)
+        return 1
+    } }
+    let open = std.sync.Shared.new_mutex<Board>(Board {})
+    let board = provide { Curl(token, p.grafana, open) } { one_round(p) }
+    std.sync.Shared.release_mutex(move open)
+    let whole = [s for s in p.asks() if board.health[s.ix()].why != ""].is_empty()
+    if keep != "" && !whole { std.sys.Stdio.eprintln("$keep: not saved, because a source did not answer") }
+    if keep != "" && whole {
+        try { std.sys.Fs.write(keep, std.bytes.of_str(std.json.encode(board.readings)))? } catch { e => {
+            std.sys.Stdio.eprintln("$keep: $e")
+            return 1
+        } }
+    }
+    let lines: Vec<str> = []
+    for s in p.asks() {
+        let h: view Health = board.health[s.ix()]
+        lines.push("${s.words().0}: ${if h.why == "" { "read" } else { h.why }}")
+    }
+    for gap in board.readings.gaps { lines.push("not known: $gap") }
+    let n = build_net(p, board.readings)
+    for s in n.stations { lines.push("${s.key}\t${s.name}\t${s.load.rate_words()}\t${bps_text(s.load.bps)}\t${std.text.join(["$name: $value" for (name, value) in s.facts], "; ")}") }
+    for w in n.wires { lines.push("${n.stations[w.a.to_u64()].name} -> ${n.stations[w.b.to_u64()].name}\t${w.load.rate_words()}\t${bps_text(w.load.bps)}\t${rate_text(w.load.bad * 100.0)}% failed") }
+    try { std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?; if whole { 0 } else { 1 } } catch { std.sys.IoError { .. } => 1 }
+}

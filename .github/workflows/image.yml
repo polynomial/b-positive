@@ -1,0 +1,67 @@
+name: Container image
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check, lint and test
+        run: docker build --target test .
+      - name: Build
+        run: docker build -t "$IMAGE:${{ github.sha }}-${{ matrix.arch }}" .
+      - name: Draw a picture
+        run: |
+          mkdir -m 777 shots
+          docker run --rm -v "$PWD/shots:/shots" "$IMAGE:${{ github.sha }}-${{ matrix.arch }}" --demo --shot /shots/demo.png
+          sudo file shots/demo.png | tee /dev/stderr | grep -q 'PNG image data, 3000 x'
+      - name: Open the window
+        run: |
+          docker run -d --name window -p 127.0.0.1:6080:6080 "$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+          sleep 20
+          docker logs window
+          curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html
+          docker exec window sh -c 'cat /proc/[0-9]*/comm' | grep -x app
+      - name: Push
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${{ github.sha }}-${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Join both architectures under one tag
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:${{ github.sha }}-amd64" "$IMAGE:${{ github.sha }}-arm64"

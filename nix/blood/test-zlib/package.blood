@@ -1,0 +1,8 @@
+Package {
+    name: "deflate"
+    entry: "deflate.main"
+    ffi: Ffi {
+        symbols: ["adler32_z"]
+        common: Link { libs: ["z"] }
+    }
+}

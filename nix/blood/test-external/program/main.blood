@@ -1,0 +1,5 @@
+namespace program
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { shout.Shout } { std.sys.Stdio.write_out("${shout.Shout.upper(97)}\n")? }
+}

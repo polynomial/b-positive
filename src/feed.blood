@@ -1,0 +1,155 @@
+/// Keeps the readings fresh. It runs on its own thread, so a slow answer never stops the window.
+namespace monitor
+
+/// The groups of questions, each with its own pace.
+@derive(Copy, Eq, Show)
+pub enum Source { Gateways, Doors, Sites, Topics, Lake, Brokers, Pods, Buckets }
+
+/// In the order of the questions: the topics take longest, so they come last.
+pub fn sources() -> [Source; 8] { [.Gateways, .Doors, .Sites, .Lake, .Buckets, .Brokers, .Pods, .Topics] }
+
+pub fn Source.ix(s: Source) -> u64 {
+    match s { .Gateways => 0, .Doors => 1, .Sites => 2, .Topics => 3, .Lake => 4, .Brokers => 5, .Pods => 6, .Buckets => 7 }
+}
+
+/// The name on screen, and where in Grafana the numbers come from.
+pub fn Source.words(s: Source) -> (str, str) {
+    match s {
+        .Gateways => ("Gateways", "Mimir")
+        .Doors => ("Load balancers, NAT, CDN", "CloudWatch")
+        .Sites => ("Public hostnames", "Loki, counts only")
+        .Topics => ("Kafka topics", "Graphite")
+        .Lake => ("Flink jobs", "Mimir")
+        .Brokers => ("Kafka brokers", "Mimir")
+        .Pods => ("Pods", "Mimir")
+        .Buckets => ("Bucket sizes", "CloudWatch")
+    }
+}
+
+/// Seconds between two questions. The logs are the most work for Grafana, so they wait longest.
+pub fn Source.every(s: Source) -> i64 {
+    match s { .Gateways => 30, .Doors | .Topics | .Brokers | .Pods => 60, .Lake => 120, .Sites => 300, .Buckets => 3600 }
+}
+
+/// How the last question to one source went.
+pub struct Health {
+    asked_s: i64 = 0
+    good_s: i64 = 0
+    why: str = ""
+    /// Failures in a row.
+    fails: u32 = 0
+}
+
+/// When to ask again. Each failure doubles the wait, up to a quarter of an hour, so that the app
+/// does not press on a Grafana that is in trouble.
+pub fn Health.next_s(h: Health, s: Source) -> i64 {
+    let wait = s.every()
+    for _ in 0..h.fails { wait = std.num.min(wait * 2, std.num.max(s.every(), 900)) }
+    h.asked_s + wait
+}
+
+/// What the thread and the window share.
+pub struct Board {
+    closing: bool = false
+    /// Goes up with every change, so the window knows when to look.
+    version: u64 = 0
+    readings: Readings = Readings {}
+    health: Vec<Health> = no_health()
+}
+
+fn no_health() -> Vec<Health> { [Health {} for _ in sources()] }
+
+/// Lists that change slowly, kept between rounds.
+struct Known { busy: Vec<Busy> = [], sizes: Map<str, f64> = Map.new(), brokers: Vec<Vec<str>> = [], gaps: Vec<str> = [], busy_s: i64 = 0, brokers_s: i64 = 0 }
+
+const RELIST_S: i64 = 600
+
+fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// Asks one source and puts its numbers into `r`. After a failure `r` keeps the older numbers.
+fn ask_source(p: Place, s: Source, mut r: Readings, mut known: Known) needs { Grafana, std.sys.Clock } fails { Refused } {
+    let now = now_s()
+    match s {
+        .Gateways => read_routes(p, mut r)?
+        .Doors => read_doors(p, mut r)?
+        .Sites => read_sites(p, mut r)?
+        .Lake => read_side_lanes(p, mut r)?
+        .Buckets => read_buckets(p, mut r)?
+        .Pods => read_pods(p, mut r)?
+        .Topics => {
+            if now - known.busy_s >= RELIST_S {
+                known.busy = find_busy(p, known.busy, mut known.gaps)?
+                known.sizes = read_sizes(p, known.busy)?
+                known.busy_s = now
+            }
+            read_lanes(p, mut r, known.busy, known.sizes)?
+            r.gaps = known.gaps.clone()
+        }
+        .Brokers => {
+            if now - known.brokers_s >= RELIST_S {
+                known.brokers = read_brokers(p)?
+                known.brokers_s = now
+            }
+            read_clusters(p, mut r, known.brokers)?
+        }
+    }
+}
+
+/// One question, with its outcome written down.
+fn refresh_source(p: Place, s: Source, mut r: Readings, mut known: Known, mut h: Health) needs { Grafana, std.sys.Clock } {
+    h.asked_s = now_s()
+    h.why = try { ask_source(p, s, mut r, mut known)?; "" } catch { Refused { why } => why }
+    if h.why == "" {
+        h.good_s = now_s()
+        h.fails = 0
+    } else { h.fails += 1 }
+}
+
+/// Asks every source once, for a picture or for `--probe`.
+pub fn one_round(p: Place) -> Board needs { Grafana, std.sys.Clock } {
+    let b = Board { version: 1 }
+    let known = Known {}
+    for s in p.asks() { refresh_source(p, s, mut b.readings, mut known, mut b.health[s.ix()]) }
+    b
+}
+
+/// What the thread takes with it.
+struct Errand { board: std.sync.Shared<std.sync.Mutex<Board>>, token: str, place: Place }
+
+fn run_errand(move e: Errand) needs { std.sys.Process, std.sys.Clock } {
+    let Errand { board, token, place } = move e
+    if token != "" { provide { Curl(token, place.grafana, board) } { keep_fresh(place, board) } }
+    std.sync.Shared.release_mutex(move board)
+}
+
+fn keep_fresh(p: Place, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { Grafana, std.sys.Clock } {
+    let r = Readings {}
+    let known = Known {}
+    let health = no_health()
+    while !board.with_mutex({ mut b => b.closing }) {
+        for s in p.asks() {
+            if board.with_mutex({ mut b => b.closing }) { return }
+            let i = s.ix()
+            if now_s() < health[i].next_s(s) { continue }
+            refresh_source(p, s, mut r, mut known, mut health[i])
+            board.with_mutex({ mut b =>
+                b.readings = r.clone()
+                b.health = health.clone()
+                b.version += 1
+            })
+        }
+        std.time.sleep(std.time.millis(250))
+    }
+}
+
+/// The window's side of the board.
+pub service News {
+    /// A copy of the board, when it changed after `version`.
+    fn after(version: u64) -> Option<Board>;
+}
+
+pub layer BoardNews(board: view std.sync.Shared<std.sync.Mutex<Board>>): News {
+    fn after(version: u64) -> Option<Board> {
+        board.with_mutex({ mut b => if b.version > version { Option<Board>.Some(b.clone()) } else { .None } })
+    }
+}

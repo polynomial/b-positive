@@ -1,0 +1,11 @@
+namespace deflate
+
+priv extern service Zlib {
+    fn adler32(start: u64, data: [u8]) -> u64 = "adler32_z"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Zlib } {
+        std.sys.Stdio.write_out("adler32 ${Zlib.adler32(1, b"Wikipedia")}\n")?
+    }
+}

@@ -1,0 +1,39 @@
+/// The camera: which piece of the world is on screen.
+namespace monitor
+
+/// `span` is how much of the world fits in the shorter side of the window, so the camera does
+/// not depend on the size of the window.
+@derive(Copy, Eq, Show)
+pub struct Cam { x: f32, y: f32, span: f32 }
+
+pub const SPAN_MIN: f32 = 1.5
+pub const SPAN_MAX: f32 = 14000.0
+
+/// The window onto the map, in points.
+@derive(Copy)
+pub struct Port { w: f32, h: f32 }
+
+pub fn Cam.scale(c: Cam, p: Port) -> f32 { std.num.max(std.num.min(p.w, p.h), 1.0) / c.span }
+
+pub fn Cam.to_screen(c: Cam, p: Port, x: f32, y: f32) -> (f32, f32) {
+    let k = c.scale(p)
+    ((x - c.x) * k + p.w / 2.0, (y - c.y) * k + p.h / 2.0)
+}
+
+pub fn Cam.to_world(c: Cam, p: Port, x: f32, y: f32) -> (f32, f32) {
+    let k = c.scale(p)
+    ((x - p.w / 2.0) / k + c.x, (y - p.h / 2.0) / k + c.y)
+}
+
+/// Zooms by `factor` (above 1 is closer) and keeps the world point under the cursor in place.
+pub fn Cam.zoom_at(c: Cam, p: Port, x: f32, y: f32, factor: f32) -> Cam {
+    let (wx, wy) = c.to_world(p, x, y)
+    let span = std.num.min(std.num.max(c.span / factor, SPAN_MIN), SPAN_MAX)
+    let ratio = span / c.span
+    Cam { x: wx + (c.x - wx) * ratio, y: wy + (c.y - wy) * ratio, span }
+}
+
+pub fn Cam.pan(c: Cam, p: Port, dx: f32, dy: f32) -> Cam {
+    let k = c.scale(p)
+    Cam { x: c.x - dx / k, y: c.y - dy / k, span: c.span }
+}

@@ -1,0 +1,279 @@
+/// The state of the app and what each message does to it. Nothing here draws.
+namespace monitor
+
+/// What the pointer or a click is on; the number is its position in the network.
+@derive(Copy, Eq, Show)
+pub enum Spot { Nothing, Station { ix: u32 }, Wire { ix: u32 }, Sources }
+
+@derive(Copy)
+pub enum Msg {
+    Look { cam: Cam }
+    Press { at: Spot, x: f32, y: f32, cam: Cam }
+    Drag { x: f32, y: f32, port: Port }
+    Release
+    Point { at: Spot, x: f32, y: f32 }
+    Leave
+    Pick { at: Spot }
+    /// Show the whole network again.
+    Fit
+    /// Time for the next picture.
+    Frame
+}
+
+@derive(Copy)
+pub struct Grab { at: Spot, x: f32, y: f32, cam: Cam, moved: bool }
+
+/// What is on screen, and how.
+pub struct Live {
+    net: Net = Net {}
+    health: Vec<Health> = no_health()
+    gaps: Vec<str> = []
+    version: u64 = 0
+    /// Why there is nothing to show at all, for example without a token.
+    trouble: str = ""
+    /// None while the whole network is in view, whatever the size of the window.
+    cam: Option<Cam> = .None
+    grab: Option<Grab> = .None
+    sel: Spot = .Nothing
+    hover: Spot = .Nothing
+    hover_at: (f32, f32)
+    /// Seconds, which move the dots.
+    clock: f64 = 0.0
+    /// A `Frame` is on its way.
+    ticking: bool = false
+    /// The time of day in seconds, which gives the numbers their age.
+    today_s: i64 = 0
+}
+
+pub fn Live.new() -> Live { Live { hover_at: (0.0, 0.0) } }
+
+pub struct App {
+    place: Place
+    live: Live
+    /// The numbers come from a file, and nothing is asked.
+    demo: bool = false
+}
+
+pub fn App.new(move place: Place) -> App { App { place: move place, live: Live.new() } }
+
+/// About thirty pictures a second.
+const FRAME_MS: i64 = 33
+
+/// The handler of the window: `on`, and the clock and the news. Each picture orders the next one.
+pub fn on_window(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { News, std.sys.Clock } {
+    if msg is .Frame { s.live.ticking = false }
+    s.live.update(msg)
+    if s.live.ticking { return cmds }
+    s.live.ticking = true
+    s.live.clock = std.time.wall_ns().to_f64() / 1.0e9
+    s.live.today_s = now_s()
+    if News.after(s.live.version) is .Some(b) { s.take(move b) }
+    cmds.after(std.time.millis(FRAME_MS), .Frame)
+    cmds
+}
+
+pub fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.live.update(msg)
+    cmds
+}
+
+pub fn App.take(mut s: App, move b: Board) { s.live.take(s.place, move b) }
+
+const MARGIN: f32 = 26.0
+
+/// The camera that shows all of the network.
+pub fn Net.fit(n: Net, port: Port) -> Cam {
+    let k = std.num.min(port.w / (n.w + 2.0 * MARGIN), port.h / (n.h + 2.0 * MARGIN))
+    Cam { x: n.w / 2.0, y: n.h / 2.0, span: std.num.max(std.num.min(port.w, port.h), 1.0) / k }
+}
+
+pub fn Live.cam_in(l: Live, port: Port) -> Cam { l.cam ?? l.net.fit(port) }
+
+/// New numbers. The network is built again, so the selection is looked up by name.
+fn Live.take(mut l: Live, p: Place, move b: Board) {
+    let net = build_net(p, b.readings)
+    l.sel = l.net.same_in(net, l.sel)
+    l.hover = l.net.same_in(net, l.hover)
+    if l.grab is .Some(g) { l.grab = .Some(Grab { at: l.net.same_in(net, g.at), x: g.x, y: g.y, cam: g.cam, moved: g.moved }) }
+    l.net = move net
+    l.health = b.health.clone()
+    l.gaps = b.readings.gaps.clone()
+    l.version = b.version
+}
+
+fn Net.find(n: Net, key: str) -> Option<u32> {
+    for i in 0..n.stations.len() { if n.stations[i].key == key { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn Net.same_in(old: Net, new: Net, at: Spot) -> Spot {
+    match at {
+        .Station { ix } => if new.find(old.stations[ix.to_u64()].key) is .Some(i) { .Station { ix: i } } else { .Nothing }
+        .Wire { ix } => {
+            let w: view Wire = old.wires[ix.to_u64()]
+            let a = new.find(old.stations[w.a.to_u64()].key) ?? return .Nothing
+            let b = new.find(old.stations[w.b.to_u64()].key) ?? return .Nothing
+            for i in 0..new.wires.len() { if new.wires[i].a == a && new.wires[i].b == b { return .Wire { ix: i.to_u32() } } }
+            .Nothing
+        }
+        _ => at
+    }
+}
+
+pub fn Live.update(mut l: Live, msg: Msg) {
+    match msg {
+        .Look { cam } => { l.cam = .Some(cam) }
+        .Press { at, x, y, cam } => {
+            l.grab = .Some(Grab { at, x, y, cam, moved: false })
+            l.hover = .Nothing
+        }
+        .Drag { x, y, port } => {
+            let .Some(g) = l.grab else { return }
+            if !g.moved && std.f32.hypot(x - g.x, y - g.y) < 4.0 { return }
+            l.grab = .Some(Grab { at: g.at, x: g.x, y: g.y, cam: g.cam, moved: true })
+            l.cam = .Some(g.cam.pan(port, x - g.x, y - g.y))
+        }
+        .Release => {
+            if l.grab is .Some(g) && !g.moved { l.sel = g.at }
+            l.grab = .None
+        }
+        .Point { at, x, y } => {
+            l.hover = at
+            l.hover_at = (x, y)
+        }
+        .Leave => { l.hover = .Nothing }
+        .Pick { at } => {
+            l.sel = at
+            l.hover = .Nothing
+        }
+        .Fit => { l.cam = .None }
+        .Frame => {}
+    }
+}
+
+/// The way of a wire: two ends, and two points that bend it. In the units of the network.
+@derive(Copy, Show)
+pub struct Way { p0: ui.canvas.Pt, c0: ui.canvas.Pt, c1: ui.canvas.Pt, p1: ui.canvas.Pt }
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn middle(r: ui.Rect) -> f32 { r.y + r.h / 2.0 }
+
+pub fn Net.way(n: Net, w: Wire) -> Way {
+    let a: view Station = n.stations[w.a.to_u64()]
+    let b: view Station = n.stations[w.b.to_u64()]
+    if w.upright {
+        let x = b.at.x + b.at.w / 2.0
+        let (y0, y1) = if b.at.y < a.at.y { (a.at.y, b.at.y + b.at.h) } else { (a.at.y + a.at.h, b.at.y) }
+        return straight(x, y0, x, y1)
+    }
+    // The Internet is as tall as the picture, so its wires leave it level.
+    if a.kind == .Cloud { return straight(a.at.x + a.at.w, middle(b.at), b.at.x, middle(b.at)) }
+    // The way out runs from right to left.
+    if b.kind == .Cloud { return straight(a.at.x, middle(a.at), b.at.x + b.at.w, middle(a.at)) }
+    let back = b.at.x < a.at.x
+    let x0 = if back { a.at.x } else { a.at.x + a.at.w }
+    let x1 = if back { b.at.x + b.at.w } else { b.at.x }
+    let mid = (x0 + x1) / 2.0
+    Way { p0: pt(x0, middle(a.at)), c0: pt(mid, middle(a.at)), c1: pt(mid, middle(b.at)), p1: pt(x1, middle(b.at)) }
+}
+
+fn straight(x0: f32, y0: f32, x1: f32, y1: f32) -> Way {
+    let p0 = pt(x0, y0)
+    let p1 = pt(x1, y1)
+    Way { p0, c0: pt(x0 + (x1 - x0) / 3.0, y0 + (y1 - y0) / 3.0), c1: pt(x0 + (x1 - x0) * 2.0 / 3.0, y0 + (y1 - y0) * 2.0 / 3.0), p1 }
+}
+
+pub fn Way.at(w: Way, t: f32) -> (f32, f32) {
+    let u = 1.0 - t
+    let a = u * u * u
+    let b = 3.0 * u * u * t
+    let c = 3.0 * u * t * t
+    let d = t * t * t
+    (a * w.p0.x + b * w.c0.x + c * w.c1.x + d * w.p1.x, a * w.p0.y + b * w.c0.y + c * w.c1.y + d * w.p1.y)
+}
+
+/// A wire is walked in this many straight pieces.
+const PIECES: u64 = 14
+
+/// Points at the same distance from each other along a wire, `first` being the way to the first.
+pub fn Way.dots(w: Way, first: f32, gap: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let (x, y) = w.at(0.0)
+    let next = first
+    for i in 1..PIECES + 1 {
+        let (x2, y2) = w.at(i.to_f32() / PIECES.to_f32())
+        let d = std.f32.hypot(x2 - x, y2 - y)
+        while next < d {
+            out.push((x + (x2 - x) * next / d, y + (y2 - y) * next / d))
+            next += gap
+        }
+        next -= d
+        x = x2
+        y = y2
+    }
+    out
+}
+
+/// How the dots of a wire move: units per second, and units from one dot to the next. Both follow
+/// the rate in steps of half a power of ten, so that small changes do not make the dots jump.
+pub fn march(rate: f64) -> (f32, f32) {
+    let step = std.f64.floor(std.f64.log10(std.num.max(rate, 0.001)) * 2.0) / 2.0
+    let level = std.num.max(std.num.min(step, 3.5), -1.5).to_f32()
+    (44.0 + 15.0 * level, 48.0 * std.f32.pow(0.69, level))
+}
+
+/// The width of a wire for its bits per second: one step for each power of ten.
+pub fn width_of(bps: f64) -> f32 {
+    if bps <= 0.0 { return 0.8 }
+    std.num.max(std.num.min(1.0 + 1.5 * (std.f64.log10(bps).to_f32() - 3.0), 11.0), 0.8)
+}
+
+/// What is at a point of the network. Stations win over wires.
+pub fn Net.spot_at(n: Net, x: f32, y: f32, reach: f32) -> Spot {
+    for i in 0..n.stations.len() {
+        let r = n.stations[i].at
+        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h { return .Station { ix: i.to_u32() } }
+    }
+    let best: Spot = .Nothing
+    let best_d: f32 = reach
+    for i in 0..n.wires.len() {
+        let way = n.way(n.wires[i])
+        let near = width_of(n.wires[i].load.bps) / 2.0
+        for s in 0..33 {
+            let (px, py) = way.at(s.to_f32() / 32.0)
+            let d = std.f32.hypot(px - x, py - y) - near
+            if d < best_d {
+                best_d = d
+                best = .Wire { ix: i.to_u32() }
+            }
+        }
+    }
+    best
+}
+
+/// The station and, for a service that also reads topics, its other station.
+pub fn Net.twins(n: Net, ix: u32) -> (u32, u32) {
+    let key = n.stations[ix.to_u64()].key.clone()
+    let other = if key.starts_with("s:") && key.len() > 2 { key.replace("s:", "r:") } else if key.starts_with("r:") && key.len() > 2 { key.replace("r:", "s:") } else { return (ix, ix) }
+    (ix, n.find(other) ?? ix)
+}
+
+/// Whether a wire belongs to what the view is about.
+pub fn Net.touches(n: Net, wire: u64, at: Spot) -> bool {
+    match at {
+        .Wire { ix } => ix.to_u64() == wire
+        .Station { ix } => {
+            let (a, b) = n.twins(ix)
+            let w: view Wire = n.wires[wire]
+            w.a == a || w.b == a || w.a == b || w.b == b
+        }
+        _ => false
+    }
+}
+
+/// "71 Mbps", or "size not known" for messages that nobody measured.
+pub fn Load.bps_words(l: Load) -> str { if l.bps > 0.0 { bps_text(l.bps) } else if l.rate > 0.0 { "size not known" } else { "no traffic" } }
+
+/// "12 s ago", "4 min ago".
+pub fn age_text(seconds: i64) -> str { if seconds < 100 { "${std.num.max(seconds, 0)} s ago" } else { "${(seconds + 30) / 60} min ago" } }

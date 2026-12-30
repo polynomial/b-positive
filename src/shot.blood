@@ -1,0 +1,93 @@
+/// Draws one frame without a window and saves it as a PNG. The steps move the app first, so a
+/// picture of any state can be made from the command line.
+namespace monitor
+
+/// Runs `steps` (see `take_step`) and writes the picture. Returns the exit code.
+fn shoot(move app: App, path: str, steps: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    for step in steps {
+        if !take_step(mut app, step) {
+            std.sys.Stdio.eprintln("unknown step: $step")
+            return 2
+        }
+    }
+    let png = render(mut app)
+    if png.is_empty() {
+        std.sys.Stdio.eprintln("the GPU gave no picture")
+        return 3
+    }
+    try { std.sys.Fs.write(path, png)?; 0 } catch { e => { std.sys.Stdio.eprintln("$path: $e"); 4 } }
+}
+
+/// `readings=FILE` with readings from `--probe --keep FILE`, then `at=STATION KEY`, `point=KEY`,
+/// `wire=KEY,KEY`, `sources=1`, `clock=SECONDS`, `look=X,Y,SPAN` or `trouble=TEXT`. The keys are
+/// the first column of `--probe`.
+fn take_step(mut s: App, step: str) -> bool needs { std.sys.Fs } {
+    let .Some(pair) = (try step.split_once("=")).ok() else { return false }
+    let value = pair.after.clone()
+    match pair.before {
+        "readings" => {
+            let readings = read_readings(value) ?? return false
+            s.take(just_read(move readings))
+            // The picture shows them as they were.
+            s.live.today_s = 1
+        }
+        "at" | "point" => {
+            let ix = s.live.net.find(value) ?? return false
+            s.live.update(if pair.before == "at" { .Pick { at: .Station { ix } } } else { .Point { at: .Station { ix }, x: 700.0, y: 400.0 } })
+        }
+        "wire" => {
+            let .Some(ends) = (try value.split_once(",")).ok() else { return false }
+            let a = s.live.net.find(ends.before) ?? return false
+            let b = s.live.net.find(ends.after) ?? return false
+            for i in 0..s.live.net.wires.len() {
+                if s.live.net.wires[i].a == a && s.live.net.wires[i].b == b { s.live.update(.Pick { at: .Wire { ix: i.to_u32() } }) }
+            }
+        }
+        "trouble" => { s.live.trouble = value.clone() }
+        "sources" => s.live.update(.Pick { at: .Sources })
+        "clock" => { s.live.clock = (try std.num.parse_f64(value)).ok() ?? return false }
+        "look" => {
+            let n: Vec<f32> = []
+            for word in value.split(",") { n.push((try std.num.parse_f32(word)).ok() ?? return false) }
+            if n.len() != 3 { return false }
+            s.live.update(.Look { cam: Cam { x: n[0], y: n[1], span: n[2] } })
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Readings that `--keep` saved.
+pub fn read_readings(file: str) -> Option<Readings> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(file)).ok() ?? return .None
+    (try std.json.decode<Readings>(text)).ok()
+}
+
+/// A board on which every source answered one second into 1970.
+fn just_read(move readings: Readings) -> Board { Board { version: 1, readings: move readings, health: [Health { asked_s: 1, good_s: 1 } for _ in sources()] } }
+
+/// The picture as a PNG file, or nothing without a GPU.
+fn render(mut app: App) -> Vec<u8> needs { ui.WindowHost } {
+    let sh = ui.Window.open(START_W, START_H, app.place.title, DARK, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return [] }
+    let scene = ui.Scene.new<Msg>(START_W, START_H)
+    scene.input_with(mut app, .Tick { now_ns: 1_000_000_000 }, draw, on)
+    let kind = scene.step_host_with(app, mut sh, draw)
+    let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+    let size = sh.pixel_size()
+    let count = size.w.to_u64() * size.h.to_u64()
+    let pixels = Vec.filled<u8>(count * 4, 0)
+    if size.is_empty() || sh.read_pixels(mut pixels) != count * 4 {
+        sh.close()
+        return []
+    }
+    sh.close()
+    // The GPU gives blue, green, red; PNG wants red, green, blue.
+    for i in 0..count {
+        let blue = pixels[i * 4]
+        pixels[i * 4] = pixels[i * 4 + 2]
+        pixels[i * 4 + 2] = blue
+        pixels[i * 4 + 3] = 255
+    }
+    (try image.png_encode(image.Image { w: size.w, h: size.h, pixels: move pixels })).ok() ?? []
+}

@@ -1,0 +1,612 @@
+/// Turns the readings into a network: stations, the wires between them, and a place for each.
+/// Requests go from left to right, from the Internet to the readers of the Kafka topics and to
+/// the buckets and databases that those fill. A wire is
+/// drawn only where a counter in Grafana sees that traffic.
+namespace monitor
+
+@derive(Copy, Eq, Show)
+pub enum Role { Cloud, Site, Cdn, Balancer, Gateway, Service, Topic, Reader, Store, Brokers, Nat, Bus }
+
+/// What the rate of a station or wire counts.
+@derive(Copy, Eq, Show)
+pub enum Unit { Hits, Messages, Rows, Conns }
+
+@derive(Copy, Show)
+pub struct Load {
+    unit: Unit
+    rate: f64
+    /// Bits per second, both ways together.
+    bps: f64 = 0.0
+    /// Share of the requests that failed with a 5xx, from 0 to 1.
+    bad: f64 = 0.0
+}
+
+pub struct Station {
+    /// Stays the same between two readings, so a selection survives them.
+    key: str
+    name: str
+    kind: Role
+    /// What it is, in a few words.
+    note: str
+    load: Load
+    facts: Vec<(str, str)> = []
+    at: ui.Rect = ui.Rect.zero()
+}
+
+pub struct Wire {
+    a: u32, b: u32
+    load: Load
+    /// Where the numbers come from.
+    source: str
+    /// Down and up next to the bus, instead of from left to right.
+    upright: bool = false
+}
+
+pub struct Net { stations: Vec<Station> = [], wires: Vec<Wire> = [], titles: Vec<(str, f32)> = [], w: f32 = NET_W, h: f32 = 1.0 }
+
+/// The columns: Internet, endpoints, load balancers, gateways, services, topics, readers, stores.
+const COLUMNS: u64 = 8
+const COLUMN_X: [f32; 8] = [0.0, 152.0, 416.0, 628.0, 832.0, 1094.0, 1384.0, 1666.0]
+const COLUMN_W: [f32; 8] = [92.0, 194.0, 146.0, 136.0, 174.0, 202.0, 196.0, 190.0]
+const COLUMN_NAMES: [str; 8] = ["", "Public endpoints", "Load balancers", "Gateways", "Services", "Kafka topics", "Readers", "Storage"]
+pub const NET_W: f32 = 1856.0
+const TOP: f32 = 34.0
+const PITCH: f32 = 43.0
+pub const STATION_H: f32 = 35.0
+
+/// How many stations a column names before the rest goes into one.
+const ROWS: u64 = 18
+
+/// Quieter than this is not drawn as a wire: one message in ten minutes.
+const SILENT: f64 = 0.0017
+
+struct Draft { net: Net, at: Map<str, u32>, wire_at: Map<str, u64> }
+
+fn Draft.station(mut d: Draft, key: str, name: str, kind: Role, note: str, unit: Unit = .Hits) -> u32 {
+    if d.at.get_cloned_str(key) is .Some(i) { return i }
+    let i = d.net.stations.len().to_u32()
+    d.net.stations.push(Station { key: key.clone(), name: name.clone(), kind, note: note.clone(), load: Load { unit, rate: 0.0 } })
+    d.at.insert(key.clone(), i)
+    i
+}
+
+/// Adds traffic between two stations; a second call for the same pair adds up.
+fn Draft.wire(mut d: Draft, a: u32, b: u32, load: Load, source: str) {
+    if load.rate < SILENT && load.bps < 1.0 { return }
+    let key = "$a $b"
+    let i = d.wire_at.get_cloned_str(key) ?? d.net.wires.len()
+    if i == d.net.wires.len() {
+        d.wire_at.insert(key, i)
+        d.net.wires.push(Wire { a, b, load, source: source.clone() })
+        return
+    }
+    let old = d.net.wires[i].load
+    let rate = old.rate + load.rate
+    let bad = if rate > 0.0 { (old.bad * old.rate + load.bad * load.rate) / rate } else { 0.0 }
+    d.net.wires[i].load = Load { unit: old.unit, rate, bps: old.bps + load.bps, bad }
+}
+
+fn Draft.fact(mut d: Draft, i: u32, name: str, value: str) { d.net.stations[i.to_u64()].facts.push((name.clone(), value.clone())) }
+
+pub fn build_net(p: Place, r: Readings) -> Net {
+    let d = Draft { net: Net {}, at: Map.new(), wire_at: Map.new() }
+    let internet = d.station("internet", "Internet", .Cloud, "Everybody who calls the public endpoints")
+    draw_gateways(mut d, p, r, internet)
+    draw_sites(mut d, p, r, internet)
+    draw_topics(mut d, r)
+    draw_stores(mut d, p, r)
+    draw_inside(mut d, p, r, internet)
+    d.add_up()
+    d.net.place(p)
+    let Draft { net, .. } = move d
+    net
+}
+
+/// Load balancer, gateway and services, with the requests and bytes that the gateways count.
+fn draw_gateways(mut d: Draft, p: Place, r: Readings, internet: u32) {
+    for g in p.gateways {
+        let Gateway { name: gateway, balancer, note, .. } = g.clone()
+        let total = Load { unit: .Hits, rate: 0.0 }
+        let bad: f64 = 0.0
+        let gate = d.station("g:$gateway", gateway, .Gateway, "Istio gateway. $note")
+        for t in r.routes {
+            if t.gateway != gateway { continue }
+            total.rate += t.hits
+            bad += t.bad
+            total.bps += t.out_bps + t.in_bps
+            let load = Load { unit: .Hits, rate: t.hits, bps: t.out_bps + t.in_bps, bad: if t.hits > 0.0 { t.bad / t.hits } else { 0.0 } }
+            let to = d.service(p, t.service)
+            d.wire(gate, to, load, "Requests and bytes counted by the gateway (Istio, in Mimir)")
+        }
+        let front = d.station("b:$balancer", "$gateway NLB", .Balancer, "Network load balancer, public")
+        total.bad = if total.rate > 0.0 { bad / total.rate } else { 0.0 }
+        // The balancer's own count has the headers and TLS too, so it comes first.
+        let counted = false
+        for door in r.doors {
+            if door.kind != .Network || !door.name.contains(balancer) { continue }
+            total.bps = door.bps
+            counted = true
+            d.fact(front, "New connections", "${rate_text(door.conns)}/s")
+            d.fact(front, "Open connections", thousands(door.open.to_u64()))
+        }
+        d.wire(front, gate, total, "${if counted { "Bytes counted by the load balancer (CloudWatch). It cannot count requests, so those come from" } else { "Counted by" }} the gateway behind it")
+        let named = false
+        for s in r.sites { if s.gateway == gateway { named = true } }
+        if !named { d.wire(if g.cdn != "" { d.cdn(p, g.cdn) } else { internet }, front, total, "All that the load balancer and the gateway behind it count. The access log names no hostname here") }
+    }
+}
+
+const NOT_ROUTED: str = "unknown"
+
+/// The station of a service that a gateway calls.
+fn Draft.service(mut d: Draft, p: Place, name: str) -> u32 {
+    if name == NOT_ROUTED { return d.station("s:none", "No service", .Service, "The gateway answered itself: health checks and unknown paths") }
+    let short = service_of(name)
+    for f in p.fronts { if f.service == short { return d.station("s:${f.service}", f.name, .Balancer, f.note) } }
+    d.station("s:$short", short, .Service, "Service on Kubernetes")
+}
+
+/// The hostnames that people and servers call, the busiest by name and the rest together.
+fn draw_sites(mut d: Draft, p: Place, r: Readings, internet: u32) {
+    let source = "Counted in the access log of the gateway (Loki). The bytes are those of the answers, without headers"
+    for g in p.gateways {
+        let Gateway { name: gateway, balancer, named, .. } = g.clone()
+        let front = d.station("b:$balancer", "", .Balancer, "")
+        let mine: Vec<Site> = [s.clone() for s in r.sites if s.gateway == gateway]
+        mine.sort_by({ a, b => b.hits.cmp(a.hits) })
+        let shown = Load { unit: .Hits, rate: 0.0 }
+        for i in 0..std.num.min(mine.len(), named) {
+            let s: view Site = mine[i]
+            shown.rate += s.hits
+            shown.bps += s.bps
+            let load = Load { unit: .Hits, rate: s.hits, bps: s.bps }
+            let before: Vec<str> = [c.id.clone() for c in p.cdns if c.origin == s.host]
+            if !before.is_empty() {
+                let cdn = d.cdn(p, before[0])
+                d.wire(cdn, front, load, "What CloudFront could not answer from its cache. $source")
+                continue
+            }
+            let host = d.station("h:${s.host}", s.host, .Site, g.site)
+            d.wire(internet, host, load, source)
+            d.wire(host, front, load, source)
+        }
+        if g.rest == "" || mine.is_empty() { continue }
+        // The log names only the busiest sites. The gateway knows the total, so the rest is the difference.
+        let all = Load { unit: .Hits, rate: 0.0 }
+        for t in r.routes {
+            if t.gateway != gateway || t.service == NOT_ROUTED { continue }
+            all.rate += t.hits
+            all.bps += t.out_bps
+        }
+        let load = Load { unit: .Hits, rate: std.num.max(all.rate - shown.rate, 0.0), bps: std.num.max(all.bps - shown.bps, 0.0) }
+        if load.rate <= 0.0 { continue }
+        let rest = d.station("h:other $gateway", g.rest, .Site, "Everything the gateway served, less the sites named here")
+        d.wire(internet, rest, load, "The gateway's total less the sites named here")
+        d.wire(rest, front, load, "The gateway's total less the sites named here")
+    }
+    for door in r.doors {
+        if door.kind == .Cdn {
+            let cdn = d.cdn(p, door.name)
+            d.wire(internet, cdn, Load { unit: .Hits, rate: door.hits, bps: door.bps + door.in_bps, bad: door.bad }, "Requests and bytes counted by CloudFront (CloudWatch)")
+        }
+        if door.kind != .App { continue }
+        for x in p.side_doors {
+            let SideDoor { piece, host, name, note } = x.clone()
+            if !door.name.contains(piece) { continue }
+            let site = d.station("h:$host", host, .Site, note)
+            let front = d.station("b:$piece", name, .Balancer, "Application load balancer, public")
+            d.fact(front, "New connections", "${rate_text(door.conns)}/s")
+            let load = Load { unit: .Hits, rate: door.hits, bps: door.bps }
+            d.wire(internet, site, load, "Requests and bytes counted by the load balancer (CloudWatch)")
+            d.wire(site, front, load, "Requests and bytes counted by the load balancer (CloudWatch)")
+        }
+    }
+}
+
+fn Draft.cdn(mut d: Draft, p: Place, id: str) -> u32 {
+    for c in p.cdns { if c.id == id { return d.station("c:$id", c.name, .Cdn, c.note) } }
+    d.station("c:$id", id, .Cdn, "CloudFront")
+}
+
+/// Who writes to and reads from each topic. Numbered topics share a station.
+fn draw_topics(mut d: Draft, r: Readings) {
+    let lanes: Vec<Lane> = []
+    for l in r.lanes { lanes.push(l.clone()) }
+    for l in r.side_lanes { lanes.push(l.clone()) }
+    let topics = Ranks {}
+    let readers = Ranks {}
+    let writers = Ranks {}
+    for l in lanes {
+        topics.add(topic_family(l.topic), l.rate)
+        if l.writes { writers.add(service_of(l.service), l.rate) } else { readers.add(service_of(l.service), l.rate) }
+    }
+    // The services behind a gateway already have a station, and keep it.
+    let taken: u64 = 0
+    for s in d.net.stations { if s.key.starts_with("s:") { taken += 1 } }
+    let new_writers = Ranks { rows: [w.clone() for w in writers.rows if !d.at.contains_str("s:${w.0}")] }
+    let loud_topics = topics.loudest(ROWS)
+    // A job that fills a bucket or a database keeps its name, however quiet it is.
+    let loud_readers = readers.loudest(ROWS, [service_of(x.service) for x in r.deposits])
+    let loud_writers = new_writers.loudest(ROWS - std.num.min(taken, ROWS - 4))
+    // Without a busy Flink job nobody knows what compression does.
+    let squeeze = if r.squeeze > 0.0 { r.squeeze } else { 1.0 }
+    let source = "Messages counted by the services themselves (Graphite). Bits per second are an estimate: messages, times their mean size${if r.squeeze > 0.0 { ", times what compression leaves of the messages that the Flink jobs read" } else { " before compression" }}"
+    // A reader does not count sizes, so it gets the mean size of what the writers send.
+    let sent: Map<str, (f64, f64)> = Map.new()
+    for l in lanes {
+        if !l.writes || l.size <= 0.0 { continue }
+        let (bytes, n) = sent.get_cloned_str(l.topic) ?? (0.0, 0.0)
+        sent.insert(l.topic.clone(), (bytes + l.size * l.rate, n + l.rate))
+    }
+    let sizes: Map<str, f64> = Map.new()
+    for (topic, (bytes, n)) in sent.entries() { sizes.insert(topic.clone(), bytes / n) }
+    // Mimir adds up what a Flink job reads by family, so a family needs a size too.
+    for family in topics.rows {
+        if !family.0.ends_with("*") || sizes.contains_str(family.0) { continue }
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for (topic, (bytes, n)) in sent.entries() { if topic_family(topic) == family.0 { sum += bytes; count += n } }
+        if count > 0.0 { sizes.insert(family.0.clone(), sum / count) }
+    }
+    for l in lanes {
+        let family = topic_family(l.topic)
+        let topic = if loud_topics.contains(family) {
+            d.station("t:$family", family, .Topic, if family.ends_with("*") { "Kafka topics that differ in a number" } else { "Kafka topic" }, .Messages)
+        } else { d.station("t:", "${topics.rows.len() - loud_topics.len()} quieter topics", .Topic, "Kafka topics, added up", .Messages) }
+        let size = if l.size > 0.0 { l.size } else { sizes.get_cloned_str(l.topic) ?? sizes.get_cloned_str(family) ?? 0.0 }
+        let load = Load { unit: .Messages, rate: l.rate, bps: if l.wire_bps > 0.0 { l.wire_bps } else { l.rate * size * squeeze * 8.0 } }
+        let name = service_of(l.service)
+        let from: str = if l.service.starts_with("flink") { "Records read by the Flink job (Mimir)" } else if l.wire_bps > 0.0 { "Records sent, by the Kafka producer itself (Mimir)" } else { source }
+        if l.writes {
+            let known = d.at.get_cloned_str("s:$name")
+            let service = if known is .Some(i) { i } else if loud_writers.contains(name) { d.station("s:$name", name, .Service, "Service on Kubernetes", .Messages) } else { d.station("s:", "Quieter writers", .Service, "Services on Kubernetes, added up", .Messages) }
+            d.wire(service, topic, load, from)
+        } else {
+            let reader = if loud_readers.contains(name) {
+                d.station("r:$name", name, .Reader, if name.starts_with("flink") { "Flink job" } else { "Service on Kubernetes, as a reader" }, .Messages)
+            } else { d.station("r:", "${readers.rows.len() - loud_readers.len()} quieter readers", .Reader, "Services on Kubernetes, added up", .Messages) }
+            d.wire(topic, reader, load, from)
+        }
+    }
+    for family in loud_topics {
+        let count: u64 = 0
+        let size: f64 = 0.0
+        let names = Set.new<str>()
+        for l in lanes {
+            if topic_family(l.topic) != family { continue }
+            if names.insert(l.topic.clone()) { count += 1 }
+            size = std.num.max(size, sizes.get_cloned_str(l.topic) ?? 0.0)
+        }
+        let i = d.station("t:$family", family, .Topic, "", .Messages)
+        if count > 1 { d.fact(i, "Topics", thousands(count)) }
+        if count == 1 && size > 0.0 { d.fact(i, "Mean message", "${bytes_text(size)} before compression") }
+    }
+}
+
+/// Names with the sum of their rates.
+struct Ranks { rows: Vec<(str, f64)> = [] }
+
+fn Ranks.add(mut r: Ranks, name: str, rate: f64) {
+    for i in 0..r.rows.len() {
+        if r.rows[i].0 == name {
+            r.rows[i].1 += rate
+            return
+        }
+    }
+    r.rows.push((name.clone(), rate))
+}
+
+/// The busiest names, or all of them when only one more would be left over.
+/// Those in `kept` count as the busiest.
+fn Ranks.loudest(r: Ranks, n: u64, kept: Vec<str> = []) -> Vec<str> {
+    let rows = r.rows.clone()
+    for i in 0..rows.len() { if kept.contains(rows[i].0) { rows[i].1 += 1.0e12 } }
+    rows.sort_by({ a, b => b.1.cmp(a.1) })
+    if rows.len() <= n { return [row.0.clone() for row in rows] }
+    [row.0.clone() for row in rows[0..n - 1]]
+}
+
+/// Where the Flink jobs put what they read: Iceberg tables in S3, databases, and checkpoints.
+fn draw_stores(mut d: Draft, p: Place, r: Readings) {
+    for x in r.deposits {
+        // The files of the last quarter of an hour can outlast the messages they came from.
+        if x.rate < SILENT && x.bps < 1.0 && !d.at.contains_str("r:${service_of(x.service)}") { continue }
+        let load = Load { unit: .Rows, rate: x.rate, bps: x.bps }
+        match x.to {
+            .Table => {
+                let home: u64 = p.stores.len()
+                // "sales_eu" is a better match for "sales_eu_orders" than "sales_" is.
+                for i in 0..p.stores.len() { if x.name.starts_with(p.stores[i].tables) && (home == p.stores.len() || p.stores[i].tables.len() > p.stores[home].tables.len()) { home = i } }
+                if home == p.stores.len() { continue }
+                let s: view Store = p.stores[home]
+                let bucket = d.bucket(r, s)
+                d.wire(d.job(x.service), bucket, load, "Rows and bytes of the files that the job committed to its Iceberg tables (Flink, in Mimir)")
+                if x.rate >= SILENT { d.fact(bucket, x.name.replace(s.tables, "").replace("_", " "), "${load.rate_words()}, ${bps_text(x.bps)}") }
+            }
+            .Database => {
+                for b in p.databases { if b.name == x.name { d.wire(d.job(x.service), d.station("d:${b.name}", b.name, .Store, b.note, .Rows), load, "Rows written, counted by the job (Flink, in Mimir). It does not count bytes") } }
+            }
+            .Checkpoint => {
+                if p.checkpoints is .Some(s) { d.wire(d.job(x.service), d.bucket(r, s), load, "An estimate: the size of the job's last checkpoint, times how often it makes one (Flink, in Mimir)") }
+            }
+        }
+    }
+}
+
+fn Draft.job(mut d: Draft, job: str) -> u32 {
+    let name = service_of(job)
+    d.station("r:$name", name, .Reader, "Flink job", .Messages)
+}
+
+/// The station of a bucket, with what S3 says about it.
+fn Draft.bucket(mut d: Draft, r: Readings, s: Store) -> u32 {
+    let key = "d:${s.bucket}"
+    if d.at.get_cloned_str(key) is .Some(i) { return i }
+    let i = d.station(key, s.name, .Store, "S3 bucket ${s.bucket}. ${s.note}", .Rows)
+    for b in r.buckets {
+        if b.name != s.bucket { continue }
+        d.fact(i, "Holds", "${bytes_text(b.bytes)} in ${thousands(b.objects.to_u64())} objects")
+        if b.grows.abs() >= 1.0e6 { d.fact(i, if b.grows > 0.0 { "Grows each day by" } else { "Shrinks each day by" }, bytes_text(b.grows.abs())) }
+    }
+    i
+}
+
+/// Our own network as one bus, with the NAT gateways, the brokers and the internal load balancers.
+fn draw_inside(mut d: Draft, p: Place, r: Readings, internet: u32) {
+    let bus = d.station("bus", "Production network", .Bus, "The private network in ${p.aws_region}. Which machine sent the traffic is not measured", .Conns)
+    for door in r.doors {
+        if door.kind == .Nat {
+            let nat = d.station("n:${door.name}", "NAT ${clip_text(door.name.replace("nat-", ""), 9)}", .Nat, "NAT gateway ${door.name}: the way out for machines without a public address", .Conns)
+            d.fact(nat, "Out to the Internet", bps_text(door.bps))
+            d.fact(nat, "In from the Internet", bps_text(door.in_bps))
+            d.fact(nat, "Open connections", thousands(door.open.to_u64()))
+            let load = Load { unit: .Conns, rate: door.conns, bps: door.bps + door.in_bps }
+            d.wire(bus, nat, load, "Counted by the NAT gateway (CloudWatch)")
+            d.wire(nat, internet, load, "Counted by the NAT gateway (CloudWatch)")
+        }
+        for f in p.fronts {
+            if door.kind != .Classic || door.name != f.balancer { continue }
+            let i = d.station("s:${f.service}", f.name, .Balancer, f.note)
+            d.fact(i, "Bytes, by the load balancer", bps_text(door.bps))
+            d.fact(i, "New connections", "${rate_text(door.conns)}/s")
+        }
+        for x in p.inner_doors {
+            let InnerDoor { piece, name, note, kafka } = x.clone()
+            if !door.name.contains(piece) { continue }
+            let i = d.station("${if kafka { "q" } else { "i" }}:$piece", name, .Balancer, note, if door.kind == .App { .Hits } else { .Conns })
+            if door.open > 0.0 { d.fact(i, "Open connections", thousands(door.open.to_u64())) }
+            let load = if door.kind == .App { Load { unit: .Hits, rate: door.hits, bps: door.bps } } else { Load { unit: .Conns, rate: door.conns, bps: door.bps } }
+            d.wire(bus, i, load, "Counted by the load balancer (CloudWatch)")
+        }
+    }
+    for c in r.clusters {
+        let zone = if c.zone.len() > 2 { c.zone[c.zone.len() - 2..c.zone.len()].clone() } else { c.zone.clone() }
+        let i = d.station("k:$zone", "brokers $zone", .Brokers, "${c.brokers} Kafka brokers in ${c.zone}. The topics above live on them", .Conns)
+        d.fact(i, "In", bps_text(c.in_bps))
+        d.fact(i, "Out", bps_text(c.out_bps))
+        d.fact(i, "Brokers", "${c.brokers}")
+        d.wire(bus, i, Load { unit: .Conns, rate: 0.0, bps: c.in_bps + c.out_bps }, "Counted by the network cards of the brokers (Netdata, in Mimir). It includes the copies between brokers")
+    }
+    for t in r.pods {
+        let facts = [("Pods, in", bps_text(t.in_bps)), ("Pods, out", bps_text(t.out_bps))]
+        for prefix in ["s:", "r:"] {
+            let .Some(i) = d.at.get_cloned_str("$prefix${t.service}") else { continue }
+            for (name, value) in facts { d.fact(i, name, value) }
+        }
+    }
+}
+
+/// The load of a station: what comes in, or what goes out where nothing comes in.
+fn Draft.add_up(mut d: Draft) {
+    let n = d.net.stations.len()
+    let into = Vec.filled<Load>(n, Load { unit: .Hits, rate: 0.0 })
+    let out = Vec.filled<Load>(n, Load { unit: .Hits, rate: 0.0 })
+    let named = Vec.filled<f64>(n, 0.0)
+    for w in d.net.wires {
+        let a = w.a.to_u64()
+        let b = w.b.to_u64()
+        // A service takes requests in and sends messages out; only its requests are its load.
+        if w.load.unit == d.net.stations[b].load.unit { into[b] = into[b].plus(w.load) }
+        if w.load.unit == d.net.stations[a].load.unit { out[a] = out[a].plus(w.load) }
+        if d.net.stations[a].kind == .Site { named[b] += w.load.bps }
+    }
+    // The requests, headers and TLS that the log leaves out still cross the Internet.
+    let unnamed: f64 = 0.0
+    for i in 0..n {
+        if d.net.stations[i].kind == .Balancer && named[i] > 0.0 { unnamed += std.num.max(out[i].bps - named[i], 0.0) }
+    }
+    for i in 0..n {
+        let unit = d.net.stations[i].load.unit
+        let use_in = into[i].rate > 0.0 || into[i].bps > 0.0
+        // A load balancer counts all bytes itself; the log of the gateway knows only the answers.
+        let kind = d.net.stations[i].kind
+        let sum = if use_in && kind != .Cloud && !(kind == .Balancer && out[i].bps > 0.0) { into[i] } else { out[i] }
+        let bps = if kind == .Cloud { sum.bps + unnamed } else { sum.bps }
+        d.net.stations[i].load = Load { unit, rate: sum.rate, bps, bad: if sum.rate > 0.0 { sum.bad / sum.rate } else { 0.0 } }
+    }
+}
+
+/// Adds rates and bits, and keeps the failures as a rate until the end.
+fn Load.plus(a: Load, b: Load) -> Load { Load { unit: b.unit, rate: a.rate + b.rate, bps: a.bps + b.bps, bad: a.bad + b.bad * b.rate } }
+
+/// The column of a station, or `NO_COLUMN` for one next to the bus.
+fn Station.column(s: Station) -> u64 {
+    match s.kind {
+        .Cloud => 0, .Site | .Cdn => 1, .Gateway => 3, .Service => 4, .Topic => 5, .Reader => 6, .Store => 7
+        .Balancer => if s.key.starts_with("b:") { 2 } else if s.key.starts_with("s:") { 4 } else { NO_COLUMN }
+        .Brokers | .Nat | .Bus => NO_COLUMN
+    }
+}
+
+const NO_COLUMN: u64 = 99
+
+/// Gives every station a place. A column is in the order of where its traffic comes from, so that
+/// wires cross as little as possible.
+fn Net.place(mut n: Net, p: Place) {
+    let tallest: u64 = 1
+    let columns: Vec<Vec<u64>> = []
+    for c in 0..COLUMNS {
+        let mine: Vec<u64> = [i for i in 0..n.stations.len() if n.stations[i].column() == c]
+        if c > 0 { tallest = std.num.max(tallest, mine.len()) }
+        columns.push(mine)
+    }
+    let height = tallest.to_f32() * PITCH
+    n.titles = [(COLUMN_NAMES[c].clone(), COLUMN_X[c]) for c in 0..COLUMNS]
+    // Endpoints: by gateway, then by traffic.
+    let order: Vec<i64> = [n.site_order(p, i) for i in 0..n.stations.len()]
+    columns[1].sort_by_key({ i => order[i] })
+    n.spread(columns[1], 1, height)
+    n.pull(columns[2], 2, height)
+    n.pull(columns[3], 3, height)
+    n.sort_near(mut columns[4])
+    n.spread(columns[4], 4, height)
+    columns[5].sort_by({ a, b => n.stations[b].load.rate.cmp(n.stations[a].load.rate) })
+    n.spread(columns[5], 5, height)
+    n.sort_near(mut columns[6])
+    n.spread(columns[6], 6, height)
+    n.pull(columns[7], 7, height)
+    n.place_inside(TOP + height + 18.0)
+    for i in 0..n.stations.len() { if n.stations[i].kind == .Cloud { n.stations[i].at = ui.Rect.new(COLUMN_X[0], TOP, COLUMN_W[0], n.h - TOP - 50.0) } }
+}
+
+/// Gateway first, then the busiest site, with the sum of the rest last.
+fn Net.site_order(n: Net, p: Place, i: u64) -> i64 {
+    let group: i64 = 99
+    for w in n.wires {
+        if w.a.to_u64() != i { continue }
+        let front: view str = n.stations[w.b.to_u64()].key
+        for g in 0..p.gateways.len() { if front == "b:${p.gateways[g].balancer}" { group = g.to_i64() } }
+        for g in 0..p.side_doors.len() { if front == "b:${p.side_doors[g].piece}" { group = (p.gateways.len() + g).to_i64() } }
+    }
+    let rate = if n.stations[i].key.starts_with("h:other ") { 0.0 } else { n.stations[i].load.rate }
+    group * 10_000_000 - (rate * 100.0).to_i64()
+}
+
+/// Rows with the same distance, over the whole height.
+fn Net.spread(mut n: Net, rows: Vec<u64>, column: u64, height: f32) {
+    let pitch = std.num.min(height / std.num.max(rows.len(), 1).to_f32(), PITCH * 1.5)
+    let start = TOP + (height - pitch * rows.len().to_f32()) / 2.0
+    for r in 0..rows.len() { n.stations[rows[r]].at = ui.Rect.new(COLUMN_X[column], start + (r.to_f32() + 0.5) * pitch - STATION_H / 2.0, COLUMN_W[column], STATION_H) }
+}
+
+/// The middle of the stations that send traffic to `i`, the busy ones counting more.
+fn Net.pulled_to(n: Net, i: u64) -> f32 {
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    for w in n.wires {
+        if w.b.to_u64() != i || n.stations[w.a.to_u64()].kind == .Cloud { continue }
+        let from = n.stations[w.a.to_u64()].at
+        let k = std.f32.sqrt(w.load.rate.to_f32()) + 0.01
+        sum += (from.y + from.h / 2.0) * k
+        weight += k
+    }
+    if weight == 0.0 { 100_000.0 } else { sum / weight }
+}
+
+fn Net.sort_near(n: Net, mut rows: Vec<u64>) {
+    let at: Vec<f32> = [n.pulled_to(i) for i in 0..n.stations.len()]
+    rows.sort_by({ a, b => at[a].cmp(at[b]) })
+}
+
+/// Few stations: each goes next to its traffic, and a neighbour in the way moves down.
+fn Net.pull(mut n: Net, rows: Vec<u64>, column: u64, height: f32) {
+    let at: Vec<f32> = [n.pulled_to(i) for i in 0..n.stations.len()]
+    let sorted = rows.clone()
+    sorted.sort_by({ a, b => at[a].cmp(at[b]) })
+    let bottom = TOP + height - STATION_H
+    let places: Vec<f32> = []
+    let free = TOP
+    for i in sorted {
+        let y = std.num.max(std.num.min(at[i] - STATION_H / 2.0, bottom), free)
+        places.push(y)
+        free = y + PITCH
+    }
+    // Back up from the bottom, when they ran over it.
+    let limit = bottom
+    for k in 0..sorted.len() {
+        let r = sorted.len() - 1 - k
+        places[r] = std.num.min(places[r], limit)
+        limit = places[r] - PITCH
+        n.stations[sorted[r]].at = ui.Rect.new(COLUMN_X[column], places[r], COLUMN_W[column], STATION_H)
+    }
+}
+
+const BUS_X: f32 = COLUMN_X[2]
+const DOOR_W: f32 = 100.0
+
+/// The bus below the columns: brokers above it, the internal load balancers under it, NAT at its left.
+fn Net.place_inside(mut n: Net, top: f32) {
+    let bus_y = top + STATION_H + 26.0
+    let nats: u64 = 0
+    let brokers: u64 = 0
+    let kafka: u64 = 0
+    let others: u64 = 0
+    let kafka_x = COLUMN_X[5]
+    // The other doors at the right begin behind those of Kafka, or where the two broker groups end.
+    let kafka_doors: u64 = 0
+    for s in n.stations { if s.key.starts_with("q:") { kafka_doors += 1 } }
+    let right_x = kafka_x + std.num.max(kafka_doors, 2).to_f32() * (DOOR_W + 10.0)
+    for i in 0..n.stations.len() {
+        if n.stations[i].column() != NO_COLUMN { continue }
+        let at = match n.stations[i].kind {
+            .Bus => ui.Rect.new(BUS_X, bus_y, NET_W - BUS_X, 16.0)
+            .Nat => {
+                nats += 1
+                ui.Rect.new(COLUMN_X[1], bus_y + 8.0 - PITCH + (nats - 1).to_f32() * PITCH + 4.0, COLUMN_W[1], STATION_H)
+            }
+            .Brokers => {
+                brokers += 1
+                ui.Rect.new(kafka_x + (brokers - 1).to_f32() * (DOOR_W + 10.0), top, DOOR_W, STATION_H)
+            }
+            _ => {
+                let under = bus_y + 16.0 + 28.0
+                if n.stations[i].key.starts_with("q:") {
+                    kafka += 1
+                    ui.Rect.new(kafka_x + (kafka - 1).to_f32() * (DOOR_W + 10.0), under, DOOR_W, STATION_H)
+                } else {
+                    // As many as fit go left of Kafka, the others to its right.
+                    let left = ((kafka_x - BUS_X) / (DOOR_W + 6.0)).to_u64()
+                    let x = if others < left { BUS_X + others.to_f32() * (DOOR_W + 6.0) } else { right_x + (others - left).to_f32() * (DOOR_W + 6.0) }
+                    others += 1
+                    ui.Rect.new(x, under, DOOR_W, STATION_H)
+                }
+            }
+        }
+        n.stations[i].at = at
+    }
+    for i in 0..n.wires.len() {
+        let a = n.stations[n.wires[i].a.to_u64()].kind
+        let b = n.stations[n.wires[i].b.to_u64()].kind
+        n.wires[i].upright = a == .Bus && b != .Nat
+    }
+    n.h = bus_y + 16.0 + 28.0 + STATION_H + 10.0
+    for s in n.stations { if s.kind == .Nat { n.h = std.num.max(n.h, s.at.y + STATION_H + 10.0) } }
+}
+
+/// "1.41 Gbps", "784 Mbps", "35 kbps".
+pub fn bps_text(bps: f64) -> str {
+    if bps >= 999.5e6 { "${short_number(bps / 1.0e9)} Gbps" } else if bps >= 999.5e3 { "${short_number(bps / 1.0e6)} Mbps" } else if bps >= 999.5 { "${short_number(bps / 1.0e3)} kbps" } else { "${short_number(bps)} bps" }
+}
+
+pub fn bytes_text(bytes: f64) -> str {
+    if bytes >= 999.5e9 { "${short_number(bytes / 1.0e12)} TB" } else if bytes >= 999.5e6 { "${short_number(bytes / 1.0e9)} GB" } else if bytes >= 999.5e3 { "${short_number(bytes / 1.0e6)} MB" } else if bytes >= 999.5 { "${short_number(bytes / 1.0e3)} kB" } else { "${short_number(bytes)} bytes" }
+}
+
+/// "1,405", "18", "2.3", "0.04", with never more digits than the counters are good for.
+pub fn rate_text(rate: f64) -> str { if rate >= 9.95 { thousands(std.f64.round(rate).to_u64()) } else { short_number(rate) } }
+
+/// Three digits below a thousand, two below ten.
+fn short_number(n: f64) -> str {
+    if n >= 9.95 { return "${std.f64.round(n).to_u64()}" }
+    let (scale, digits) = if n >= 0.95 { (10.0f64, 1u64) } else { (100.0f64, 2u64) }
+    let whole = std.f64.round(n * scale).to_u64()
+    if whole == 0 { return if n > 0.0 { "<0.01" } else { "0" } }
+    let text = "$whole"
+    while text.len() <= digits { text = "0$text" }
+    "${text[0..text.len() - digits]}.${text[text.len() - digits..text.len()]}"
+}
+
+pub fn Unit.words(u: Unit) -> str { match u { .Hits => "hits/s", .Messages => "msg/s", .Rows => "rows/s", .Conns => "conn/s" } }
+
+/// "1,405 hits/s".
+pub fn Load.rate_words(l: Load) -> str { "${rate_text(l.rate)} ${l.unit.words()}" }

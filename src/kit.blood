@@ -1,0 +1,83 @@
+/// The small pieces that the window is made of.
+namespace monitor
+
+pub const RIGHT_W: f32 = 348.0
+const PAD: f32 = 14.0
+const DARK: ui.tokens.Theme = ui.tokens.Theme.Dark
+/// Most labels on screen at once.
+const LABELS_MAX: u64 = 140
+
+fn panel_box(mut v: ui.View<Msg>, w: f32) -> ui.Box {
+    ui.Box { style: v.style(ui.Style { bg: .Some(panel()) }), w: .Fixed { pt: w }, h: .Fill }
+}
+
+fn padded(top: f32, gap: f32) -> ui.Box { ui.Box { gap, pad: ui.Insets { left: PAD, right: PAD, top, bottom: 0.0 } } }
+
+/// A row that answers to a click anywhere on it.
+fn pressable(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(raised()), pressed_bg: .Some(line()), radius: 5.0, pad: ui.Insets.xy(6.0, 4.0) })
+}
+
+fn swatch(mut v: ui.View<Msg>, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color), radius: 5.0 })
+    v.rect("swatch", ui.Box { style: st, w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 } })
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = head_style(mut v)
+    v.text(key, text, st)
+}
+
+fn head_line(mut v: ui.View<Msg>, kicker: str, title: str) {
+    let tiny = tiny_style(mut v)
+    v.text("kicker", kicker, tiny)
+    let st = title_style(mut v)
+    v.text("name", title, st)
+}
+
+/// A small label with its text under it. Nothing is drawn for an empty text.
+fn fact(mut v: ui.View<Msg>, label: str, text: str) {
+    if text == "" { return }
+    v.col("fact-$label", ui.Box { gap: 1.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 3.0, bottom: 0.0 } }) { mut v =>
+        let tiny = tiny_style(mut v)
+        v.text("label", label, tiny)
+        let body = body_style(mut v)
+        v.text("text", text, body)
+    }
+}
+
+/// A circle as a filled square with fully round corners, which the GPU draws in one step.
+fn paint_disc(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, fill: ui.Color, border_w: f32 = 0.0, border: ui.Color = ui.Color.clear()) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - r, y - r, 2.0 * r, 2.0 * r), fill, radius: r, border_w, border_color: border })
+}
+
+fn on_screen(port: Port, x: f32, y: f32, r: f32) -> bool { x + r > 0.0 && x - r < port.w && y + r > 0.0 && y - r < port.h }
+
+/// The mark of a station where many requests fail.
+fn paint_alarm(mut v: ui.View<Msg>, x: f32, y: f32) {
+    paint_disc(mut v, x, y, 6.5, rgb(0xf18a59), 1.5, ground())
+    let _ = v.paint_text("!", ui.PaintText { at: ui.Rect.new(x - 6.0, y - 6.5, 12.0, 13.0), color: ground(), font: ui.Font.aligned(10.0, ui.FACE_BOLD, .Center) })
+}
+
+fn letters(text: str) -> f32 {
+    let n: f32 = 0.0
+    for _ in text.chars() { n += 1.0 }
+    n
+}
+
+/// Labels that are already on screen, so that the next one does not cover them.
+struct Labels { taken: Vec<ui.Rect> }
+
+/// Writes a line centred on `x`, if there is room. Letters are about half as wide as high.
+fn Labels.put(mut l: Labels, mut v: ui.View<Msg>, text: str, x: f32, y: f32, pt: f32, face: u8, color: ui.Color) -> bool {
+    if l.taken.len() >= LABELS_MAX { return false }
+    let w = letters(text) * pt * 0.56 + 8.0
+    let at = ui.Rect.new(std.num.max(x - w / 2.0, 4.0), y, w, pt * 1.45)
+    for t in l.taken {
+        if at.x < t.x + t.w && t.x < at.x + at.w && at.y < t.y + t.h && t.y < at.y + at.h { return false }
+    }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: ground().with_alpha(0.66), radius: 4.0 })
+    let _ = v.paint_text(text, ui.PaintText { at, color, font: ui.Font.aligned(pt, face, .Center) })
+    l.taken.push(at)
+    true
+}

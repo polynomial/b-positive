@@ -1,0 +1,15 @@
+Work in the macOS build sandbox, which does not let Blood look at /usr/bin/clang.
+Blood took that as a broken Xcode shim and refused every compiler.
+
+--- a/compiler/emit/link_proof/probe.blood
++++ b/compiler/emit/link_proof/probe.blood
+@@ -246,7 +246,8 @@
+     let exists = try {
+         provide { std.sys.SystemFs } { std.sys.Fs.exists(shim_path)? }
+     } catch {
+-        std.sys.IoError { .. } => true
++        // A sandbox can hide the shim. Then it cannot be what the caller resolved.
++        std.sys.IoError { .. } => false
+     }
+     if !exists {
+         return (true, .None)

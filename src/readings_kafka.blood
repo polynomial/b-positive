@@ -1,0 +1,311 @@
+/// Messages per second for each service and topic, from the counters the services keep in
+/// Graphite. There can be very many of them, most for numbered topics that nobody uses any more. So the app first finds the ones that move, one service at a time, and then asks only
+/// for those.
+namespace monitor
+
+/// The topics that one service writes, or reads, at the moment.
+pub struct Busy { service: str, writes: bool, topics: Vec<str> }
+
+@derive(std.Json)
+struct Series { target: str, datapoints: Vec<Vec<Option<f64>>> }
+
+fn graphite(p: Place, targets: Vec<str>, patience_s: u64 = PATIENCE_S) -> Vec<Series> needs { Grafana } fails { Refused } {
+    let form = std.text.join(["target=${url_text(t)}" for t in targets], "&")
+    let text = Grafana.post_form("${via(p.graphite)}/render", "$form&from=-15min&until=now&format=json", patience_s)?
+    try { std.json.decode<Vec<Series>>(text)? } catch { e => fail unreadable("Graphite", e) }
+}
+
+/// The names in the path of a counter. A `*` stands for any name.
+pub struct Counter { service: str = "*", topic: str = "*", class: str = "*" }
+
+/// Reads the names out of the path of a counter, or gives none when it is not a path like `like`.
+/// With "shop.SERVICE.sent.TOPIC.count", "shop.basket.sent.orders.count" is `orders` from `basket`.
+fn counter_in(like: str, target: str) -> Option<Counter> {
+    // Functions stand around the path: "maximumAbove(nonNegativeDerivative(shop.basket.sent.orders.count),0)".
+    let from: u64 = 0
+    for i in 0..target.len() { if target[i..i + 1] == "(" { from = i + 1 } }
+    let to = from
+    while to < target.len() && target[to..to + 1] != ")" && target[to..to + 1] != "," { to += 1 }
+    let words = [w.clone() for w in target[from..to].clone().split(".")]
+    let shape = [w.clone() for w in like.split(".")]
+    if words.len() != shape.len() { return .None }
+    let out = Counter {}
+    for i in 0..words.len() {
+        match shape[i] {
+            "SERVICE" => { out.service = words[i].clone() }
+            "TOPIC" => { out.topic = words[i].clone() }
+            "CLASS" => { out.class = words[i].clone() }
+            _ => { if words[i] != shape[i] { return .None } }
+        }
+    }
+    .Some(out)
+}
+
+fn path_of(like: str, c: Counter) -> str {
+    std.text.join([match w { "SERVICE" => c.service.clone(), "TOPIC" => c.topic.clone(), "CLASS" => c.class.clone(), _ => w.clone() } for w in like.split(".")], ".")
+}
+
+/// The path up to one of the names, to ask Graphite for all that can stand there.
+fn up_to(like: str, name: str, c: Counter) -> str {
+    let before: Vec<str> = []
+    for w in like.split(".") {
+        if w == name { break }
+        before.push(w.clone())
+    }
+    before.push("*")
+    path_of(std.text.join(before, "."), c)
+}
+
+@derive(std.Json)
+struct Branch { text: str }
+
+/// Seconds that one service may take. A healthy answer takes less than two.
+const SERVICE_PATIENCE_S: u64 = 12
+
+/// The counter that moves with each message that a service writes or reads.
+fn Counters.moves(k: Counters, writes: bool) -> str { if writes { k.sent.clone() } else { k.read.clone() } }
+
+/// True when `name` is one of the words between the dots of the path.
+fn names(path: str, name: str) -> bool {
+    for w in path.split(".") { if w == name { return true } }
+    false
+}
+
+/// The class in the key of a size. It tells sizes apart only when both paths name it.
+fn Counters.size_class(k: Counters, class: str) -> str { if names(k.sent, "CLASS") && names(k.sizes, "CLASS") { class.clone() } else { "*" } }
+
+/// The bytes of a message that `c` counts, or 0 when that is not known. Only the counters of writers
+/// come with a size.
+pub fn Counters.size_of(k: Counters, sizes: Map<str, f64>, c: Counter, writes: bool) -> f64 {
+    if !writes { return 0.0 }
+    let class = k.size_class(c.class)
+    sizes.get_cloned_str("${c.service} ${c.topic} $class") ?? sizes.get_cloned_str("${c.service} ${topic_family(c.topic)} $class") ?? 0.0
+}
+
+/// Why the counters cannot be used. Without both names, the answers would be read as something else.
+pub fn Counters.fault(k: Counters) -> Option<str> {
+    for path in [k.sent.clone(), k.sizes.clone(), k.read.clone()] {
+        if path != "" && !(names(path, "SERVICE") && names(path, "TOPIC")) { return .Some("the counter $path needs both SERVICE and TOPIC, each between two dots") }
+    }
+    .None
+}
+
+fn Counters.has_many_topics(k: Counters, service: str) -> bool {
+    for m in k.many_topics { if m == service { return true } }
+    false
+}
+
+fn index_of(p: Place, path: str) -> Vec<str> needs { Grafana } fails { Refused } {
+    let text = Grafana.ask("${via(p.graphite)}/metrics/find?query=${url_text(path)}")?
+    let found = try { std.json.decode<Vec<Branch>>(text)? } catch { e => fail unreadable("Graphite", e) }
+    [b.text.clone() for b in found]
+}
+
+/// The topics that `service` writes and that are not numbered.
+fn shared_topics(p: Place, service: str) -> Vec<str> needs { Grafana } fails { Refused } {
+    let sent = p.counters.sent.clone()
+    let out: Vec<str> = []
+    let classes: Vec<str> = if names(sent, "CLASS") { index_of(p, up_to(sent, "CLASS", Counter { service: service.clone() }))? } else { ["*"] }
+    for class in classes {
+        for topic in index_of(p, up_to(sent, "TOPIC", Counter { service: service.clone(), class: class.clone() }))? {
+            if topic_family(topic) == topic && !out.contains(topic) { out.push(topic.clone()) }
+        }
+    }
+    out
+}
+
+/// The services that have counters.
+fn services(p: Place) -> Vec<str> needs { Grafana } fails { Refused } {
+    let out: Vec<str> = []
+    let asked = ""
+    for like in [p.counters.moves(true), p.counters.moves(false)] {
+        let path = up_to(like, "SERVICE", Counter {})
+        if like == "" || path == asked { continue }
+        for service in index_of(p, path)? { if !out.contains(service) { out.push(service.clone()) } }
+        asked = path
+    }
+    out
+}
+
+/// Finds the counters that moved in the last quarter of an hour, and says in `gaps` what it could
+/// not find out. It asks one question at a time, asks once more where Graphite was slow, and stops
+/// when three questions in a row got no answer. `old` is the last list, for services that stay silent.
+pub fn find_busy(p: Place, old: Vec<Busy>, mut gaps: Vec<str>) -> Vec<Busy> needs { Grafana } fails { Refused } {
+    let busy: Vec<Busy> = []
+    let slow: Vec<Busy> = []
+    let silent: u64 = 0
+    gaps = []
+    for service in services(p)? {
+        for writes in [true, false] {
+            if p.counters.moves(writes) == "" { continue }
+            if writes && p.counters.has_many_topics(service) { gaps.push("what $service writes to numbered topics") }
+            let empty = Busy { service: service.clone(), writes, topics: [] }
+            let found = try { moving(p, empty)? } catch { Refused { why } => {
+                slow.push(move empty)
+                silent += 1
+                if silent == 3 { fail Refused { why } }
+                continue
+            } }
+            silent = 0
+            if !found.topics.is_empty() { busy.push(move found) }
+        }
+    }
+    for s in slow {
+        let found = try { moving(p, s)? } catch { Refused { .. } => {
+            gaps.push("the topics that ${s.service} ${if s.writes { "writes" } else { "reads" }} by now")
+            for o in old { if o.service == s.service && o.writes == s.writes { busy.push(o.clone()) } }
+            continue
+        } }
+        if !found.topics.is_empty() { busy.push(move found) }
+    }
+    busy
+}
+
+/// The topics of one service whose counters move.
+fn moving(p: Place, of: Busy) -> Busy needs { Grafana } fails { Refused } {
+    let out = Busy { service: of.service.clone(), writes: of.writes, topics: [] }
+    let topics = "*"
+    if of.writes && p.counters.has_many_topics(of.service) {
+        let shared = shared_topics(p, of.service)?
+        if shared.is_empty() { return out }
+        topics = "{${std.text.join(shared, ",")}}"
+    }
+    let like = p.counters.moves(of.writes)
+    for s in graphite(p, ["maximumAbove(nonNegativeDerivative(${path_of(like, Counter { service: of.service.clone(), topic: topics.clone() })}),0)"], SERVICE_PATIENCE_S)? {
+        let .Some(c) = counter_in(like, s.target) else { continue }
+        if !out.topics.contains(c.topic) { out.topics.push(c.topic.clone()) }
+    }
+    out
+}
+
+fn targets_of(like: str, busy: Vec<Busy>, writes: bool) -> Vec<str> {
+    if like == "" { return [] }
+    [path_of(like, Counter { service: b.service.clone(), topic: "{${std.text.join(b.topics, ",")}}" }) for b in busy if b.writes == writes]
+}
+
+/// Topics of one family that are asked for their size. Graphite is too slow for all of them at once.
+const SIZE_SAMPLE: u64 = 20
+
+/// Mean sizes of messages in bytes before compression, for each writing class of a service, by
+/// topic. For a family of topics it is the mean of a sample, under the name of the family.
+pub fn read_sizes(p: Place, busy: Vec<Busy>) -> Map<str, f64> needs { Grafana } fails { Refused } {
+    let sizes: Map<str, f64> = Map.new()
+    let sample = [Busy { service: b.service.clone(), writes: b.writes, topics: a_few(b.topics) } for b in busy]
+    let targets = targets_of(p.counters.sizes, sample, true)
+    if targets.is_empty() { return sizes }
+    let families: Map<str, (f64, f64)> = Map.new()
+    for s in graphite(p, targets)? {
+        let .Some(c) = counter_in(p.counters.sizes, s.target) else { continue }
+        let size = usual(s.datapoints)
+        let family = topic_family(c.topic)
+        if size <= 0.0 { continue }
+        let class = p.counters.size_class(c.class)
+        sizes.insert("${c.service} ${c.topic} $class", size)
+        if family == c.topic { continue }
+        let key = "${c.service} $family $class"
+        let (sum, n) = families.get_cloned_str(key) ?? (0.0, 0.0)
+        families.insert(key, (sum + size, n + 1.0))
+    }
+    for (key, (sum, n)) in families.entries() { sizes.insert(key.clone(), sum / n) }
+    sizes
+}
+
+/// All topics with a name of their own, and the first ones of each family.
+pub fn a_few(topics: Vec<str>) -> Vec<str> {
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    for t in topics {
+        let family = topic_family(t)
+        let n = seen.get_cloned_str(family) ?? 0
+        if n >= SIZE_SAMPLE { continue }
+        seen.insert(family, n + 1)
+        out.push(t.clone())
+    }
+    out
+}
+
+pub fn read_lanes(p: Place, mut r: Readings, busy: Vec<Busy>, sizes: Map<str, f64>) needs { Grafana } fails { Refused } {
+    let lanes: Vec<Lane> = []
+    let at: Map<str, u64> = Map.new()
+    for writes in [true, false] {
+        let like = p.counters.moves(writes)
+        let targets = targets_of(like, busy, writes)
+        if targets.is_empty() { continue }
+        for s in graphite(p, targets)? {
+            let .Some(c) = counter_in(like, s.target) else { continue }
+            let rate = steady_rate(s.datapoints)
+            if rate <= 0.0 { continue }
+            let key = "${c.service} ${c.topic} $writes"
+            let i = at.get_cloned_str(key) ?? lanes.len()
+            if i == lanes.len() {
+                at.insert(key, i)
+                lanes.push(Lane { service: c.service.clone(), topic: c.topic.clone(), writes, rate: 0.0 })
+            }
+            // Two classes of one service can write to the same topic, each with its own size.
+            let size = p.counters.size_of(sizes, c, writes)
+            lanes[i].size = (lanes[i].size * lanes[i].rate + size * rate) / (lanes[i].rate + rate)
+            lanes[i].rate += rate
+        }
+    }
+    r.lanes = move lanes
+}
+
+/// The mean of the points that are not zero.
+fn usual(points: Vec<Vec<Option<f64>>>) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for p in points {
+        if p.len() < 2 { continue }
+        let value = p[0] ?? continue
+        if value <= 0.0 { continue }
+        sum += value
+        n += 1.0
+    }
+    if n == 0.0 { 0.0 } else { sum / n }
+}
+
+/// How fast a counter grows, per second. The counters are sums over pods: a pod that reports late
+/// makes the sum fall and jump back, and a pod that stops makes it fall for good. So this leaves
+/// out every fall and the step after it, and takes the middle one of the other steps.
+pub fn steady_rate(points: Vec<Vec<Option<f64>>>) -> f64 {
+    let seen: Vec<(f64, f64)> = []
+    for p in points {
+        if p.len() < 2 { continue }
+        seen.push((p[1] ?? continue, p[0] ?? continue))
+    }
+    if seen.len() < 3 { return 0.0 }
+    let steps: Vec<f64> = []
+    let fell = false
+    for i in 1..seen.len() {
+        let step = slope(seen[i - 1], seen[i])
+        if step >= 0.0 && !fell { steps.push(step) }
+        fell = step < 0.0
+    }
+    let usual_step = middle_of(move steps)
+    if usual_step > 0.0 { return usual_step }
+    // Less than one message in most minutes: only longer stretches show the growth.
+    let slopes: Vec<f64> = []
+    for i in 0..seen.len() { for j in i + 1..seen.len() { slopes.push(slope(seen[i], seen[j])) } }
+    std.num.max(middle_of(move slopes), 0.0)
+}
+
+fn slope(a: (f64, f64), b: (f64, f64)) -> f64 { if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 } }
+
+fn middle_of(move xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    xs.sort()
+    let half = xs.len() / 2
+    if xs.len() % 2 == 1 { xs[half] } else { (xs[half - 1] + xs[half]) / 2.0 }
+}
+
+/// Numbered topics, such as one for each parcel, are alike. This gives all of them one name: "parcel_1000000001_c23b" becomes "parcel_*".
+pub fn topic_family(topic: str) -> str {
+    let kept = ""
+    for word in topic.split("_") {
+        let digits: u64 = 0
+        for i in 0..word.len() { if is_digit(word.byte(i)) { digits += 1 } }
+        if word.len() >= 8 && digits > 0 && kept != "" { return "${kept}_*" }
+        kept = if kept == "" { word.clone() } else { "${kept}_$word" }
+    }
+    kept
+}

@@ -1,0 +1,409 @@
+/// Draws the traffic: the stations of the network, the wires between them, and dots that run along
+/// the wires. The width of a wire is its bits per second, the dots are its requests or messages.
+namespace monitor
+
+const BAR_H: f32 = 46.0
+/// A canvas takes 256 strokes, and a steep curve is cut into a dozen.
+const CANVAS_WIRES: u64 = 16
+
+pub fn unit_ink(u: Unit) -> ui.Color { rgb(match u { .Hits => 0x3987e5, .Messages | .Rows => 0xb89a10, .Conns => 0x8f858a }) }
+
+/// The same three, lighter, for the dots on top of the wires.
+fn dot_ink(u: Unit) -> ui.Color { rgb(match u { .Hits => 0xa9cdf8, .Messages | .Rows => 0xf0d75c, .Conns => 0xd8ced2 }) }
+
+/// More than this share of failed requests gets a mark.
+const BAD_SHARE: f64 = 0.01
+
+/// The whole window.
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let port = Port { w: std.num.max(v.width(), 120.0), h: std.num.max(v.height() - BAR_H, 120.0) }
+    v.key(.Escape, ui.Mods {}, .Pick { at: .Nothing })
+    v.key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, .Fit)
+    let cam = s.live.cam_in(port)
+    v.key(.Char { ch: 61u32 }, ui.Mods { cmd: true }, .Look { cam: cam.zoom_at(port, port.w / 2.0, port.h / 2.0, 1.5) })
+    v.key(.Char { ch: 45u32 }, ui.Mods { cmd: true }, .Look { cam: cam.zoom_at(port, port.w / 2.0, port.h / 2.0, 0.67) })
+    v.col("window", ui.Box.fill()) { mut v =>
+        draw_bar(s, mut v)
+        v.stack("scene", ui.Box.fill()) { mut v =>
+            draw_net(s, mut v, cam, port)
+            if s.live.sel != .Nothing { draw_details(s, mut v, cam, port) }
+        }
+    }
+}
+
+/// The title, the legend, and how fresh the numbers are.
+fn draw_bar(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(panel()) })
+    v.row("bar", ui.Box { style: st, h: .Fixed { pt: BAR_H }, pad: ui.Insets.xy(PAD, 0.0), gap: 16.0, align: .Center }) { mut v =>
+        let title = title_style(mut v)
+        v.text("title", s.place.title, title)
+        for (u, w) in [(Unit.Hits, 122.0f32), (.Messages, 160.0), (.Conns, 132.0)] {
+            v.row("unit${u.words()}", ui.Box { w: .Fixed { pt: w }, gap: 6.0, align: .Center }) { mut v =>
+                swatch(mut v, unit_ink(u))
+                let soft = soft_style(mut v)
+                v.text("words", match u { .Hits => "Requests (hits/s)", .Messages | .Rows => "Messages, rows (per s)", .Conns => "New connections" }, soft)
+            }
+        }
+        let tiny = tiny_style(mut v)
+        v.row("how", ui.Box { w: .Fixed { pt: 262.0 } }) { mut v => v.text("words", "Dots: closer and faster is more. Width, bits/s:", tiny) }
+        for (bps, words) in [(1.0e4f64, "10 k"), (1.0e6, "1 M"), (1.0e8, "100 M")] {
+            v.row("width$words", ui.Box { w: .Fixed { pt: 60.0 }, gap: 5.0, align: .Center }) { mut v =>
+                let line = v.style(ui.Style { bg: .Some(faint()) })
+                v.rect("line", ui.Box { style: line, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: width_of(bps) } })
+                v.text("words", words, tiny)
+            }
+        }
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        let press = pressable(mut v)
+        v.row("health", ui.Box { style: press, w: .Fixed { pt: 330.0 }, gap: 7.0, align: .Center }) { mut v =>
+            let (good, words) = if s.demo { (true, "Demo: every number is invented") } else { s.live.health_words(s.place.asks()) }
+            let ok = rgb(if good { 0x4aa564 } else { 0xfbb315 })
+            swatch(mut v, ok)
+            let soft = soft_style(mut v)
+            v.text("words", words, soft)
+        }
+        v.on_click(.Pick { at: if s.live.sel == .Sources { .Nothing } else { .Sources } })
+    }
+}
+
+/// Whether every source answered, and one line about it.
+pub fn Live.health_words(l: Live, asks: Vec<Source>) -> (bool, str) {
+    if l.trouble != "" { return (false, l.trouble.clone()) }
+    let asked: u64 = 0
+    let oldest = l.today_s
+    let failed: Vec<str> = []
+    for s in asks {
+        let h: view Health = l.health[s.ix()]
+        if h.asked_s == 0 { continue }
+        asked += 1
+        if h.why != "" { failed.push(s.words().0.clone()) } else { oldest = std.num.min(oldest, h.good_s) }
+    }
+    let n = asks.len()
+    if asked < n { return (failed.is_empty(), "Reading Grafana: $asked of $n sources") }
+    if failed.is_empty() { return (true, "Live from Grafana, oldest number read ${age_text(l.today_s - oldest)}") }
+    (false, "No answer: ${std.text.join(failed, ", ")}")
+}
+
+/// A place in the network, on screen.
+fn on_glass(cam: Cam, port: Port, r: ui.Rect) -> ui.Rect {
+    let k = cam.scale(port)
+    let (x, y) = cam.to_screen(port, r.x, r.y)
+    ui.Rect.new(x, y, r.w * k, r.h * k)
+}
+
+fn draw_net(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port) {
+    let st = v.style(ui.Style { bg: .Some(ground()), clip_children: true })
+    v.stack("net", ui.Box { style: st, w: .Fixed { pt: port.w }, h: .Fixed { pt: port.h } }) { mut v =>
+        if v.is_probe { return }
+        if s.live.version == 0 {
+            draw_waiting(s, mut v, port)
+            return
+        }
+        let focus = if s.live.hover is .Station { .. } || s.live.hover is .Wire { .. } { s.live.hover } else { s.live.sel }
+        draw_wires(s, mut v, cam, port, focus)
+        v.stack("dots", ui.Box.fill()) { mut v => draw_dots(s, mut v, cam, port, focus) }
+        v.stack("stations", ui.Box.fill()) { mut v =>
+            draw_stations(s, mut v, cam, port, focus)
+        }
+        v.stack("words", ui.Box.fill()) { mut v => draw_wire_words(s, mut v, cam, port, focus) }
+        v.stack("hint", ui.Box.fill()) { mut v => draw_hint(s, mut v, port) }
+    }
+    v.on_input { move e =>
+        let (x, y) = cam.to_world(port, e.x, e.y)
+        let near = 5.0 / cam.scale(port)
+        match e.kind {
+            .Down { .. } => .Send(.Press { at: s.live.net.spot_at(x, y, near), x: e.x, y: e.y, cam })
+            .Move => {
+                if s.live.grab is .Some(_) { return .Send(.Drag { x: e.x, y: e.y, port }) }
+                let at = s.live.net.spot_at(x, y, near)
+                if at == .Nothing && s.live.hover == .Nothing { .Pass } else { .Send(.Point { at, x: e.x, y: e.y }) }
+            }
+            .Up { .. } => .Send(.Release)
+            .Leave => .Send(.Leave)
+            .Wheel { dx, dy, precise } => {
+                if e.mods.shift { return .Send(.Look { cam: cam.pan(port, -dx - dy, 0.0) }) }
+                let step: f32 = if precise { 0.006 } else { 0.02 }
+                .Send(.Look { cam: cam.zoom_at(port, e.x, e.y, std.f32.exp(-dy * step)) })
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// The first round takes about half a minute; this shows what is still to come.
+fn draw_waiting(s: App, mut v: ui.View<Msg>, port: Port) {
+    let head = if s.live.trouble != "" { s.live.trouble.clone() } else { "Asking Grafana what the network does…" }
+    let _ = v.paint_text(head, ui.PaintText { at: ui.Rect.new(0.0, port.h / 2.0 - 30.0, port.w, 22.0), color: ink(), font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center) })
+    let under = if s.live.trouble != "" { "Set GRAFANA_TOKEN, or name a file that sets it: --env FILE. --demo needs none." } else { "The first numbers take a few seconds, the Kafka topics about half a minute." }
+    let _ = v.paint_text(under, ui.PaintText { at: ui.Rect.new(0.0, port.h / 2.0, port.w, 18.0), color: muted(), font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) })
+}
+
+/// How much of its colour a wire keeps while something else is in focus.
+fn Net.strength(n: Net, wire: u64, focus: Spot) -> f32 { if focus == .Nothing || focus == .Sources { 0.36 } else if n.touches(wire, focus) { 0.75 } else { 0.09 } }
+
+fn draw_wires(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port, focus: Spot) {
+    let n: view Net = s.live.net
+    let k = cam.scale(port)
+    let chunk: u64 = 0
+    while chunk * CANVAS_WIRES < n.wires.len() {
+        let from = chunk * CANVAS_WIRES
+        let to = std.num.min(from + CANVAS_WIRES, n.wires.len())
+        v.canvas("wires$chunk", ui.Size { w: port.w, h: port.h }) { mut c, _ =>
+            for i in from..to {
+                let w: view Wire = n.wires[i]
+                let way = n.way(w)
+                c.cubic_bezier(cam_pt(cam, port, way.p0), cam_pt(cam, port, way.c0), cam_pt(cam, port, way.c1), cam_pt(cam, port, way.p1), ui.canvas.StrokeStyle { width: std.num.max(width_of(w.load.bps) * k, 0.7), ink: unit_ink(w.load.unit).with_alpha(n.strength(i, focus)) })
+            }
+        }
+        chunk += 1
+    }
+}
+
+fn cam_pt(cam: Cam, port: Port, p: ui.canvas.Pt) -> ui.canvas.Pt {
+    let (x, y) = cam.to_screen(port, p.x, p.y)
+    ui.canvas.Pt.new(x, y)
+}
+
+/// The dots run the way the requests and messages go. A wire without a counted rate has none.
+fn draw_dots(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port, focus: Spot) {
+    let n: view Net = s.live.net
+    let k = cam.scale(port)
+    for i in 0..n.wires.len() {
+        let w: view Wire = n.wires[i]
+        if w.load.rate < SILENT { continue }
+        let (speed, gap) = march(w.load.rate)
+        let first = ((s.live.clock * speed.to_f64()) % gap.to_f64()).to_f32()
+        let r = std.num.max((1.3 + width_of(w.load.bps) * 0.22) * std.f32.sqrt(k), 1.1)
+        let strength = n.strength(i, focus)
+        let ink = dot_ink(w.load.unit).with_alpha(if strength < 0.2 { 0.16 } else { 0.95 })
+        for (x, y) in n.way(w).dots(first, gap) {
+            let (sx, sy) = cam.to_screen(port, x, y)
+            if on_screen(port, sx, sy, r) { paint_disc(mut v, sx, sy, r, ink) }
+        }
+    }
+}
+
+fn draw_stations(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port, focus: Spot) {
+    let n: view Net = s.live.net
+    let k = cam.scale(port)
+    for (title, x) in n.titles {
+        if title == "" { continue }
+        let (sx, sy) = cam.to_screen(port, x, 2.0)
+        let _ = v.paint_text(title, ui.PaintText { at: ui.Rect.new(sx, sy, 200.0 * k, 18.0 * k), color: muted(), font: ui.Font.sized(std.num.max(12.5 * k, 9.0), ui.FACE_SEMIBOLD) })
+    }
+    // While something is in focus, the stations it has nothing to do with step back.
+    let near = Vec.filled<bool>(n.stations.len(), focus == .Nothing || focus == .Sources)
+    if focus is .Station { ix } {
+        let (a, b) = n.twins(ix)
+        near[a.to_u64()] = true
+        near[b.to_u64()] = true
+    }
+    for i in 0..n.wires.len() {
+        if !n.touches(i, focus) { continue }
+        near[n.wires[i].a.to_u64()] = true
+        near[n.wires[i].b.to_u64()] = true
+    }
+    for i in 0..n.stations.len() {
+        let t: view Station = n.stations[i]
+        let r = on_glass(cam, port, t.at)
+        if r.x > port.w || r.x + r.w < 0.0 || r.y > port.h || r.y + r.h < 0.0 { continue }
+        let me: Spot = .Station { ix: i.to_u32() }
+        let edge = if s.live.sel == me { ink() } else if s.live.hover == me { muted() } else { line() }
+        let _ = v.paint_rect(ui.PaintRect { at: r, fill: if near[i] { part_fill() } else { band_fill() }, radius: 6.0 * k, border_w: if s.live.sel == me { 2.0 } else { 1.0 }, border_color: edge })
+        let words = if near[i] { ink() } else { rgb(0x5f555a) }
+        let soft = if near[i] { muted() } else { rgb(0x4d4449) }
+        match t.kind {
+            .Cloud => draw_cloud(mut v, t, r, k, words, soft)
+            .Bus => {
+                let _ = v.paint_text(t.name, ui.PaintText { at: ui.Rect.new(r.x + 10.0 * k, r.y + 1.0 * k, r.w, r.h), color: soft, font: ui.Font.sized(10.0 * k, ui.FACE_MEDIUM) })
+            }
+            _ => {
+                // A coloured edge says what the station counts.
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x + 3.0 * k, r.y + 6.0 * k, 3.0 * k, r.h - 12.0 * k), fill: unit_ink(t.load.unit).with_alpha(if near[i] { 1.0 } else { 0.3 }), radius: 1.5 * k })
+                let room = r.w - 14.0 * k
+                let _ = v.paint_text(clip_text(t.name, (t.at.w / 6.3).to_u64()), ui.PaintText { at: ui.Rect.new(r.x + 11.0 * k, r.y + 3.0 * k, room, 15.0 * k), color: words, font: ui.Font.sized(11.5 * k, ui.FACE_MEDIUM) })
+                let _ = v.paint_text(t.numbers(), ui.PaintText { at: ui.Rect.new(r.x + 11.0 * k, r.y + 18.0 * k, room, 14.0 * k), color: soft, font: ui.Font.sized((if t.at.w <= DOOR_W { 9.8 } else { 10.5 }) * k, ui.FACE_REGULAR) })
+            }
+        }
+        if t.load.unit == .Hits && t.load.bad >= BAD_SHARE { paint_alarm(mut v, r.x + r.w - 2.0, r.y + 2.0) }
+    }
+}
+
+/// Both measures in one line, as short as the station is wide.
+pub fn Station.numbers(t: Station) -> str {
+    if t.load.rate <= 0.0 { return t.load.bps_words() }
+    if t.at.w <= DOOR_W { return "${rate_text(t.load.rate)}/s · ${bps_text(t.load.bps)}" }
+    if t.load.bps <= 0.0 { t.load.rate_words() } else { "${t.load.rate_words()} · ${bps_text(t.load.bps)}" }
+}
+
+fn draw_cloud(mut v: ui.View<Msg>, t: Station, r: ui.Rect, k: f32, words: ui.Color, soft: ui.Color) {
+    let y = r.y + r.h * 0.42
+    for (text, dy, size, face, color) in [(t.name.clone(), 0.0f32, 14.0f32, ui.FACE_SEMIBOLD, words), (t.load.rate_words(), 22.0, 11.5, ui.FACE_REGULAR, soft), (bps_text(t.load.bps), 38.0, 11.5, ui.FACE_REGULAR, soft)] {
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(r.x, y + dy * k, r.w, size * 1.4 * k), color, font: ui.Font.aligned(size * k, face, .Center) })
+    }
+}
+
+/// Numbers on the wires in focus, where there is room between the stations.
+fn draw_wire_words(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port, focus: Spot) {
+    let n: view Net = s.live.net
+    let k = cam.scale(port)
+    let labels = Labels { taken: [] }
+    for t in n.stations { labels.taken.push(on_glass(cam, port, t.at)) }
+    let order: Vec<u64> = [i for i in 0..n.wires.len() if n.touches(i, focus)]
+    order.sort_by({ a, b => n.wires[b].load.bps.cmp(n.wires[a].load.bps) })
+    let pt = std.num.max(std.num.min(10.0 * k, 12.0), 9.5)
+    for i in order {
+        let w: view Wire = n.wires[i]
+        let way = n.way(w)
+        let text = if w.load.rate > 0.0 { "${w.load.rate_words()}, ${w.load.bps_words()}" } else { w.load.bps_words() }
+        for t in [0.5f32, 0.3, 0.7] {
+            let (x, y) = way.at(t)
+            let (sx, sy) = cam.to_screen(port, x, y)
+            if !on_screen(port, sx, sy, 0.0) { continue }
+            if labels.put(mut v, text, sx, sy - pt * 0.7, pt, ui.FACE_MEDIUM, ink()) { break }
+        }
+    }
+}
+
+/// The name, both numbers and what it is, next to the pointer.
+fn draw_hint(s: App, mut v: ui.View<Msg>, port: Port) {
+    if s.live.grab is .Some(_) { return }
+    let (head, load, note) = s.live.net.about(s.live.hover) ?? return
+    let numbers = if load.rate > 0.0 { "${load.rate_words()}, ${load.bps_words()}" } else { load.bps_words() }
+    let under = clip_text(note, 90)
+    let w = std.num.max(std.num.max(letters(head) * 7.2, letters(numbers) * 6.4), letters(under) * 5.9) + 22.0
+    let x = std.num.max(std.num.min(s.live.hover_at.0 + 16.0, port.w - w - 8.0), 8.0)
+    let y = std.num.min(s.live.hover_at.1 + 18.0, port.h - 70.0)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, 62.0), fill: raised(), radius: 7.0, border_w: 1.0, border_color: line() })
+    let _ = v.paint_text(head, ui.PaintText { at: ui.Rect.new(x + 11.0, y + 6.0, w, 17.0), color: ink(), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+    let _ = v.paint_text(numbers, ui.PaintText { at: ui.Rect.new(x + 11.0, y + 23.0, w, 16.0), color: ink(), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let _ = v.paint_text(under, ui.PaintText { at: ui.Rect.new(x + 11.0, y + 40.0, w, 16.0), color: muted(), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+}
+
+/// Name, load and one line about a station or a wire.
+pub fn Net.about(n: Net, at: Spot) -> Option<(str, Load, str)> {
+    match at {
+        .Station { ix } => {
+            let t: view Station = n.stations[ix.to_u64()]
+            .Some((t.name.clone(), t.load, t.note.clone()))
+        }
+        .Wire { ix } => {
+            let w: view Wire = n.wires[ix.to_u64()]
+            .Some(("${n.stations[w.a.to_u64()].name} → ${n.stations[w.b.to_u64()].name}", w.load, w.source.clone()))
+        }
+        _ => .None
+    }
+}
+
+/// The details lie over the map, on the side where the selection is not.
+fn draw_details(s: App, mut v: ui.View<Msg>, cam: Cam, port: Port) {
+    let left = match s.live.sel {
+        .Station { ix } => s.live.net.stations[ix.to_u64()].at.x
+        .Wire { ix } => s.live.net.stations[s.live.net.wires[ix.to_u64()].a.to_u64()].at.x
+        _ => 0.0
+    }
+    let on_left = cam.to_screen(port, left, 0.0).0 > port.w / 2.0
+    v.row("over", ui.Box.fill()) { mut v =>
+        if !on_left { v.spacer("push", .Fill, .Fixed { pt: 1.0 }) }
+        let b = panel_box(mut v, RIGHT_W)
+        v.col("details", b) { mut v =>
+            v.scroll("body", ui.Box.fill()) { mut v =>
+                v.col("in", padded(14.0, 7.0)) { mut v =>
+                    match s.live.sel {
+                        .Station { ix } => about_station(s, mut v, ix)
+                        .Wire { ix } => about_wire(s, mut v, ix)
+                        _ => about_sources(s, mut v)
+                    }
+                    v.spacer("end", .Fill, .Fixed { pt: 16.0 })
+                }
+            }
+        }
+    }
+}
+
+fn load_facts(mut v: ui.View<Msg>, l: Load) {
+    let name = match l.unit { .Hits => "Requests", .Messages => "Messages", .Rows => "Rows written", .Conns => "New connections" }
+    fact(mut v, name, if l.rate > 0.0 { l.rate_words() } else { "Not counted here" })
+    fact(mut v, if l.unit == .Messages || l.unit == .Rows { "Volume" } else { "Volume, both ways" }, l.bps_words())
+    if l.unit == .Hits && l.bad > 0.0 { fact(mut v, "Failed with a 5xx", "${rate_text(l.bad * 100.0)}%, or ${rate_text(l.bad * l.rate)}/s") }
+}
+
+fn about_station(s: App, mut v: ui.View<Msg>, ix: u32) {
+    let n: view Net = s.live.net
+    let t: view Station = n.stations[ix.to_u64()]
+    head_line(mut v, t.note, t.name)
+    load_facts(mut v, t.load)
+    for (name, value) in t.facts { fact(mut v, name, value) }
+    let (_, twin) = n.twins(ix)
+    if twin != ix { live_entry(mut v, "twin", if t.kind == .Reader { "Also a service that writes" } else { "Also a reader of topics" }, n.stations[twin.to_u64()].numbers(), .Station { ix: twin }) }
+    wire_list(n, mut v, "Comes from", ix, true)
+    wire_list(n, mut v, "Goes to", ix, false)
+}
+
+fn wire_list(n: Net, mut v: ui.View<Msg>, title: str, ix: u32, into: bool) {
+    let mine: Vec<u64> = [i for i in 0..n.wires.len() if (if into { n.wires[i].b } else { n.wires[i].a }) == ix]
+    if mine.is_empty() { return }
+    mine.sort_by({ a, b => n.wires[b].load.rate.cmp(n.wires[a].load.rate) })
+    v.spacer("gap$into", .Fill, .Fixed { pt: 6.0 })
+    heading(mut v, "head$into", title)
+    for i in mine {
+        let w: view Wire = n.wires[i]
+        let other = if into { w.a } else { w.b }
+        let numbers = if w.load.rate > 0.0 { "${w.load.rate_words()} · ${w.load.bps_words()}" } else { w.load.bps_words() }
+        live_entry(mut v, "wire$i", n.stations[other.to_u64()].name, numbers, .Wire { ix: i.to_u32() })
+    }
+}
+
+fn live_entry(mut v: ui.View<Msg>, key: str, head: str, sub: str, to: Spot) {
+    let st = pressable(mut v)
+    v.col(key, ui.Box { style: st, gap: 1.0 }) { mut v =>
+        let body = body_style(mut v)
+        v.text("head", head, body)
+        let tiny = tiny_style(mut v)
+        v.text("sub", sub, tiny)
+    }
+    v.on_click(.Pick { at: to })
+}
+
+fn about_wire(s: App, mut v: ui.View<Msg>, ix: u32) {
+    let n: view Net = s.live.net
+    let w: view Wire = n.wires[ix.to_u64()]
+    let a: view Station = n.stations[w.a.to_u64()]
+    let b: view Station = n.stations[w.b.to_u64()]
+    head_line(mut v, "Connection", "${a.name} → ${b.name}")
+    load_facts(mut v, w.load)
+    fact(mut v, "Copies", n.copies(ix) ?? "")
+    fact(mut v, "Where the numbers come from", w.source)
+    v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
+    heading(mut v, "ends", "Its two ends")
+    live_entry(mut v, "a", a.name, a.numbers(), .Station { ix: w.a })
+    live_entry(mut v, "b", b.name, b.numbers(), .Station { ix: w.b })
+}
+
+/// How often a service reads each message of a topic, when that is clearly more than once.
+pub fn Net.copies(n: Net, wire: u32) -> Option<str> {
+    let w: view Wire = n.wires[wire.to_u64()]
+    let topic: view Station = n.stations[w.a.to_u64()]
+    if topic.kind != .Topic { return .None }
+    let written: f64 = 0.0
+    for x in n.wires { if x.b == w.a { written += x.load.rate } }
+    if written <= 0.0 || w.load.rate < 2.0 * written { return .None }
+    .Some("${n.stations[w.b.to_u64()].name} reads each message about ${rate_text(w.load.rate / written)} times, as it does when every pod needs its own copy")
+}
+
+/// Every group of questions to Grafana, with its age and its last failure.
+fn about_sources(s: App, mut v: ui.View<Msg>) {
+    if s.demo {
+        head_line(mut v, "Where the numbers come from", "A file")
+        fact(mut v, "Demo", "This network does not exist, and nothing is asked. Start the app without --demo to see a real one.")
+        return
+    }
+    head_line(mut v, "Where the numbers come from", "Grafana")
+    for x in s.place.asks() {
+        let h: view Health = s.live.health[x.ix()]
+        let (name, place) = x.words()
+        let age = if h.good_s == 0 { "not read yet" } else { "read ${age_text(s.live.today_s - h.good_s)}" }
+        fact(mut v, "$name, from $place, every ${x.every()} s", if h.why == "" { age } else { "! ${h.why}. Last $age" })
+    }
+    for i in 0..s.live.gaps.len() { fact(mut v, "Not known ${i + 1}", s.live.gaps[i]) }
+}

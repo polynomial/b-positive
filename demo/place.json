@@ -1,0 +1,127 @@
+{
+  "title": "Copper Kettle",
+  "grafana": "https://grafana.copperkettle.example",
+  "aws_region": "eu-west-1",
+  "gateways": [
+    {
+      "name": "shop",
+      "balancer": "k8s-gateways-shop",
+      "note": "The shop in every country",
+      "named": 7,
+      "rest": "All other countries",
+      "site": "Shop"
+    },
+    {
+      "name": "app",
+      "balancer": "k8s-gateways-app",
+      "note": "The phone app",
+      "site": "Phone app"
+    },
+    {
+      "name": "partners",
+      "balancer": "k8s-gateways-partners",
+      "note": "Warehouses and marketplaces, server to server",
+      "site": "Partner endpoint"
+    },
+    {
+      "name": "images",
+      "balancer": "k8s-gateways-images",
+      "note": "Behind CloudFront, for product pictures",
+      "cdn": "EIMAGES"
+    }
+  ],
+  "cdns": [
+    {
+      "id": "EIMAGES",
+      "name": "images.copperkettle.example",
+      "note": "CloudFront, in front of the images gateway",
+      "origin": "images-origin.copperkettle.example"
+    },
+    {
+      "id": "EBLOG",
+      "name": "blog.copperkettle.example",
+      "note": "CloudFront, for the blog's pages"
+    }
+  ],
+  "side_doors": [
+    {
+      "piece": "k8s-status",
+      "host": "status.copperkettle.example",
+      "name": "status ALB",
+      "note": "Status page"
+    },
+    {
+      "piece": "k8s-telemetry",
+      "host": "rum.copperkettle.example",
+      "name": "telemetry ALB",
+      "note": "Browser telemetry collector"
+    }
+  ],
+  "inner_doors": [
+    {
+      "piece": "kafka-1a",
+      "name": "kafka 1a NLB",
+      "note": "Network load balancer that Kafka clients call first",
+      "kafka": true
+    },
+    {
+      "piece": "kafka-1b",
+      "name": "kafka 1b NLB",
+      "note": "Network load balancer that Kafka clients call first",
+      "kafka": true
+    },
+    {
+      "piece": "k8s-metrics",
+      "name": "boards ALB",
+      "note": "Internal load balancer of the dashboards"
+    },
+    {
+      "piece": "k8s-logs",
+      "name": "logs ALB",
+      "note": "Internal load balancer that takes in the logs"
+    },
+    {
+      "piece": "k8s-search",
+      "name": "search ALB",
+      "note": "Internal load balancer of the product search"
+    },
+    {
+      "piece": "db-proxy",
+      "name": "db proxy NLB",
+      "note": "Internal load balancer in front of the databases"
+    }
+  ],
+  "stores": [
+    {
+      "tables": "lake_clicks_",
+      "bucket": "copperkettle-lake-clicks",
+      "name": "S3 clicks",
+      "note": "Tables for the evening reports"
+    },
+    {
+      "tables": "lake_orders_",
+      "bucket": "copperkettle-lake-orders",
+      "name": "S3 orders",
+      "note": "Tables for the evening reports"
+    },
+    {
+      "tables": "lake_stock_",
+      "bucket": "copperkettle-lake-stock",
+      "name": "S3 stock",
+      "note": "Tables for the evening reports"
+    }
+  ],
+  "checkpoints": {
+    "tables": "",
+    "bucket": "copperkettle-flink-state",
+    "name": "S3 job state",
+    "note": "Checkpoints, from which a job starts again"
+  },
+  "databases": [
+    {
+      "name": "Cassandra baskets",
+      "note": "Baskets, filled by the Flink job Baskets",
+      "counter": "baskets_rows_written"
+    }
+  ]
+}

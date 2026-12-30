@@ -1,0 +1,580 @@
+/// Tests on an invented network and invented answers. Nothing here asks Grafana.
+namespace monitor
+
+fn points(values: Vec<Option<f64>>) -> Vec<Vec<Option<f64>>> {
+    [[values[i], Option<f64>.Some(1000.0 + 60.0 * i.to_f64())] for i in 0..values.len()]
+}
+
+test "a pod that reports late does not move the rate of a counter" {
+    // Ten messages a second, with one point that misses half of the pods and one that is empty.
+    let counter: Vec<Option<f64>> = [.Some(50_000.0), .Some(50_600.0), .Some(25_900.0), .None, .Some(52_400.0), .Some(53_000.0), .Some(53_600.0)]
+    assert (steady_rate(points(counter)) - 10.0).abs() < 0.01
+    assert steady_rate(points([.Some(7.0), .Some(7.0), .Some(7.0)])) == 0.0
+    assert steady_rate(points([.Some(7.0), .None])) == 0.0
+}
+
+test "pods that stop do not hide the rate of the others" {
+    // The counter grows by 600 a minute, and falls for good four times, as when a service shrinks.
+    let counter: Vec<Option<f64>> = [.Some(90_000.0), .Some(90_600.0), .Some(91_200.0), .Some(88_000.0), .Some(85_000.0), .Some(85_600.0), .Some(80_000.0), .Some(20_000.0), .Some(80_900.0), .Some(81_500.0), .Some(78_000.0), .Some(78_600.0), .Some(79_200.0)]
+    assert steady_rate(points(counter)) == 10.0
+}
+
+test "a counter that moves once in a few minutes still has a rate" {
+    let counter: Vec<Option<f64>> = [Option<f64>.Some(std.f64.floor(i.to_f64() / 3.0)) for i in 0..15]
+    let rate = steady_rate(points(counter))
+    assert rate > 0.004 && rate < 0.007
+}
+
+test "numbered topics get one name" {
+    assert topic_family("parcel_1000000001_c23b") == "parcel_*"
+    assert topic_family("receipts_1000000002_x1000000000000003") == "receipts_*"
+    assert topic_family("weekly_stock_count") == "weekly_stock_count"
+    assert topic_family("orders_retry1") == "orders_retry1"
+    let many = ["receipts_10000000$i" for i in 100..400]
+    many.push("orders")
+    assert a_few(many).len() == SIZE_SAMPLE + 1
+}
+
+test "a pod belongs to its workload, whatever kind that is" {
+    assert pod_owner("basket-api-5c7d9f6b8-x2x4z") == "basket-api"
+    assert pod_owner("basket-api-0") == "basket-api"
+    assert pod_owner("basket-api-x2x4z") == "basket-api"
+    assert pod_owner("basket") == "basket"
+}
+
+test "without an access log, a gateway behind CloudFront is not counted twice" {
+    let p = example()
+    p.gateways[1].cdn = "E1"
+    let r = invented()
+    r.sites = []
+    r.doors.push(Door { kind: .Cdn, name: "E1", hits: 9000.0, bps: 7.0e6, in_bps: 0.0, conns: 0.0, open: 0.0, bad: 0.0 })
+    let n = build_net(p, r)
+    assert load_between(n, "c:E1", "b:k8s-gateways-partners").rate == 500.0
+    assert load_between(n, "internet", "b:k8s-gateways-partners").rate == -1.0
+    assert n.stations[(n.find("internet") ?? 0).to_u64()].load.rate == 10_000.0
+}
+
+test "the token goes nowhere without TLS, except on this computer" {
+    for address in ["https://grafana.example.com", "http://localhost:3000", "http://127.0.0.1", "http://[::1]:3000/grafana"] { assert unsafe_address(address) is .None }
+    for address in ["http://grafana.example.com", "http://localhost.example.com", "http://localhost:1@example.com", "https://a@example.com", "file:///etc", "localhost", ""] { assert unsafe_address(address) is .Some(_) }
+}
+
+test "a suffix of Flink jobs is left out at the end only" {
+    let p = example()
+    p.job_suffix = "_Job"
+    assert p.job("Basket_Job_Totals_Job") == "flink: Basket Job Totals"
+    assert p.job("Basket") == "flink: Basket"
+}
+
+test "CloudWatch minutes that are not complete stay out of the mean" {
+    let minutes: Vec<Option<f64>> = [Option<f64>.Some(i.to_f64() * 60_000.0) for i in 0..6]
+    let values: Vec<Option<f64>> = [.Some(999.0), .Some(60.0), .None, .Some(120.0), .Some(5.0), .Some(1.0)]
+    assert settled(minutes, values, 180.0, false) == 60.0
+    assert settled(minutes, values, 180.0, true) == 90.0
+}
+
+/// CloudWatch, where every answer is one balancer with 60 requests in each of eight minutes. The
+/// newest minute began `age_s` seconds ago.
+layer FakeCloudWatch(age_s: i64): Grafana needs { std.sys.Clock } {
+    fn ask(_path: str) -> str fails { Refused } { fail Refused { why: "not in this test" } }
+    fn post_form(_path: str, _form: str, _patience_s: u64) -> str fails { Refused } { fail Refused { why: "not in this test" } }
+    fn post_json(_path: str, _body: str) -> str fails { Refused } {
+        let last = (now_s() - age_s) * 1000
+        let times = std.text.join(["${last - 60_000 * i}" for i in [7i64, 6, 5, 4, 3, 2, 1, 0]], ",")
+        let frame = "{\"schema\":{\"fields\":[{},{\"labels\":{\"LoadBalancer\":\"app/a\"}}]},\"data\":{\"values\":[[$times],[60,60,60,60,60,60,60,60]]}}"
+        "{\"results\":{${std.text.join(["\"q$i\":{\"frames\":[$frame]}" for i in 0..wanted().len()], ",")}}}"
+    }
+}
+
+test "a load balancer that reports late is not taken for a quiet one" {
+    for age_s in [10i64, 100, 245] {
+        let r = Readings {}
+        provide { std.sys.Host } { provide { FakeCloudWatch(age_s) } { read_doors(example(), mut r)? } }
+        let hits: Vec<f64> = [d.hits for d in r.doors if d.kind == .App]
+        assert hits == [1.0]
+    }
+}
+
+test "curl settings keep a quote or a new line inside the value" {
+    assert curl_line("url", "a\"b\\c\nd") == "url = \"a\\\"b\\\\c d\"\n"
+}
+
+test "the token comes from a settings file, with or without export and quotes" {
+    assert token_in("A=1\nexport GRAFANA_TOKEN=\"abc\"\n") is .Some(t) && t == "abc"
+    assert token_in("GRAFANA_TOKEN=abc") is .Some(t) && t == "abc"
+    assert token_in("OTHER=abc") is .None
+}
+
+/// Grafana with a Graphite that knows two services and does not answer for those in `stuck`.
+struct Heard { asked: Vec<str> = [] }
+
+layer FakeGraphite(heard: view std.sync.Shared<std.sync.Mutex<Heard>>, stuck: Vec<str>): Grafana {
+    fn ask(path: str) -> str fails { Refused } {
+        heard.with_mutex({ mut h => h.asked.push(path.clone()) })
+        if path.ends_with("query=shop.%2A") { return "[{\"text\":\"basket\"},{\"text\":\"couriers\"},{\"text\":\"prices\"},{\"text\":\"letters\"}]" }
+        if path.ends_with("sent.%2A") { return "[{\"text\":\"Impl\"}]" }
+        "[{\"text\":\"orders\"},{\"text\":\"parcel_1000000001_c23b\"}]"
+    }
+    fn post_form(_path: str, form: str, _patience_s: u64) -> str fails { Refused } {
+        heard.with_mutex({ mut h => h.asked.push(form.clone()) })
+        for s in stuck { if form.contains(s) { fail Refused { why: "no answer in time" } } }
+        "[{\"target\":\"maximumAbove(nonNegativeDerivative(shop.basket.kafka.sent.Impl.visits.count),0)\",\"datapoints\":[]}]"
+    }
+    fn post_json(_path: str, _body: str) -> str fails { Refused } { fail Refused { why: "not in this test" } }
+}
+
+/// The gaps after one search, whether it gave up, and all that was asked. The search before it
+/// found `prices` writing to one topic.
+fn search(stuck: Vec<str>) -> (Vec<str>, bool, Vec<str>) {
+    let heard = std.sync.Shared.new_mutex<Heard>(Heard {})
+    let gaps: Vec<str> = []
+    let gave_up = provide { FakeGraphite(heard, stuck) } { try { 
+        let old = Busy { service: "prices", writes: true, topics: ["kept"] }
+        let busy = find_busy(example(), [old], mut gaps)?
+        if gaps.len() > 1 { for b in busy { if b.topics.contains("kept") { gaps.push("kept") } } }
+        false
+    } catch { Refused { .. } => true } }
+    let asked = heard.with_mutex({ mut h => h.asked.clone() })
+    std.sync.Shared.release_mutex(move heard)
+    (gaps, gave_up, asked)
+}
+
+test "the search for topics never asks for the topics of all parcels" {
+    let (gaps, gave_up, asked) = search([])
+    assert !gave_up && gaps.len() == 1
+    let named = false
+    for a in asked {
+        if !a.contains("shop.couriers") || !a.contains("kafka.sent") || !a.contains("maximumAbove") { continue }
+        assert !a.contains("%2A.%2A.count") && !a.contains("parcel_")
+        named = named || a.contains("orders")
+    }
+    assert named
+}
+
+test "only writers have a size, with or without a class in the path" {
+    let sizes: Map<str, f64> = Map.new()
+    sizes.insert("basket orders *", 100.0)
+    let c = Counter { service: "basket", topic: "orders" }
+    let k = Counters { sent: "MYCLASS.SERVICE.sent.TOPIC.count", sizes: "MYCLASS.SERVICE.sent.TOPIC.bytes", read: "MYCLASS.SERVICE.read.TOPIC.count" }
+    assert k.size_of(sizes, c, true) == 100.0
+    assert k.size_of(sizes, c, false) == 0.0
+}
+
+test "a counter without both names is refused" {
+    assert Counters {}.fault() is .None
+    assert example().counters.fault() is .None
+    assert Counters { sent: "prod.kafka.TOPIC.count" }.fault() is .Some(_)
+    assert Counters { read: "prod.THESERVICE.TOPIC.count" }.fault() is .Some(_)
+}
+
+test "one silent service leaves a gap, and three end the search" {
+    let (gaps, gave_up, once_more) = search(["shop.prices.kafka.sent"])
+    assert !gave_up && gaps.contains("the topics that prices writes by now") && gaps.contains("kept")
+    assert [a.clone() for a in once_more if a.contains("shop.prices") && a.contains("kafka.sent")].len() == 2
+    let (_, stopped, asked) = search(["shop."])
+    assert stopped && [a.clone() for a in asked if a.contains("maximumAbove")].len() == 3
+}
+
+/// The settings of an invented shop.
+fn example() -> Place {
+    Place {
+        title: "Shop", grafana: "https://grafana.example.com", mimir: "m", loki: "l", cloudwatch: "c", graphite: "g"
+        gateways: [
+            Gateway { name: "web", balancer: "k8s-gateways-web", note: "The shop", named: 9, rest: "All other sites" }
+            Gateway { name: "partners", balancer: "k8s-gateways-partners", note: "Partners" }
+        ]
+        inner_doors: [InnerDoor { piece: "kafka-boot", name: "kafka-boot", note: "Internal" }]
+        counters: Counters { sent: "shop.SERVICE.kafka.sent.CLASS.TOPIC.count", sizes: "shop.SERVICE.kafka.sent.CLASS.TOPIC.bytes", read: "shop.SERVICE.kafka.read.TOPIC.count", many_topics: ["couriers"] }
+        brokers: [BrokerGroup { zone: "eu-west-1b", tag: "kafka-*" }]
+        stores: [
+            Store { tables: "sales_", bucket: "shop-orders", name: "S3 orders", note: "" }
+            Store { tables: "sales_eu_", bucket: "shop-orders-eu", name: "S3 orders EU", note: "" }
+        ]
+        checkpoints: .Some(Store { tables: "", bucket: "shop-checkpoints", name: "S3 checkpoints", note: "" })
+        databases: [Database { name: "Stock", note: "", counter: "rows" }]
+    }
+}
+
+fn door(kind: DoorKind, name: str, bps: f64, conns: f64) -> Door { Door { kind, name: name.clone(), hits: 0.0, bps, in_bps: 0.0, conns, open: 3.0, bad: 0.0 } }
+
+fn lane(service: str, topic: str, writes: bool, rate: f64, size: f64) -> Lane { Lane { service: service.clone(), topic: topic.clone(), writes, rate, size } }
+
+fn invented() -> Readings {
+    let sites = [Site { gateway: "web", host: "site$i.example.com", hits: 40.0 - i.to_f64(), bps: 1.0e6 } for i in 0..20]
+    Readings {
+        routes: [
+            Route { gateway: "web", service: "shop-api", hits: 1000.0, bad: 20.0, out_bps: 60.0e6, in_bps: 20.0e6 }
+            Route { gateway: "partners", service: "import-api", hits: 500.0, bad: 0.0, out_bps: 1.0e6, in_bps: 4.0e6 }
+        ]
+        sites
+        doors: [door(.Network, "net/k8s-gateways-web-1/2", 90.0e6, 300.0), door(.Nat, "nat-0a1b2c3d4e5f", 5.0e6, 12.0), door(.Classic, "kafka-boot-1", 1.0e6, 0.5)]
+        lanes: [
+            lane("shop-api", "orders", true, 1000.0, 10_000.0), lane("prices", "orders", false, 1000.0, 0.0)
+            lane("prices", "price_change", true, 2.0, 1000.0), lane("shop-api", "price_change", false, 200.0, 0.0)
+        ]
+        side_lanes: [lane("flink: Orders", "orders", false, 3.0, 0.0)]
+        deposits: [
+            Deposit { service: "flink: Orders", to: .Table, name: "sales_orders", rate: 100.0, bps: 8.0e6 }
+            Deposit { service: "flink: Orders", to: .Table, name: "sales_returns", rate: 50.0, bps: 1.0e6 }
+            Deposit { service: "flink: Orders", to: .Table, name: "sales_eu_orders", rate: 7.0, bps: 1.0e5 }
+            Deposit { service: "flink: Orders", to: .Checkpoint, name: "", rate: 0.0, bps: 8.0e4 }
+            Deposit { service: "flink: Orders", to: .Database, name: "Stock", rate: 33.0, bps: 0.0 }
+        ]
+        buckets: [Bucket { name: "shop-orders", bytes: 2.0e12, objects: 1500.0, grows: 5.0e9 }]
+        squeeze: 0.25
+        clusters: [Cluster { zone: "eu-west-1b", brokers: 3, in_bps: 400.0e6, out_bps: 700.0e6 }]
+    }
+}
+
+fn wire_between(n: Net, a: str, b: str) -> Option<u32> {
+    let from = n.find(a) ?? return .None
+    let to = n.find(b) ?? return .None
+    for i in 0..n.wires.len() { if n.wires[i].a == from && n.wires[i].b == to { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn load_between(n: Net, a: str, b: str) -> Load { if wire_between(n, a, b) is .Some(i) { n.wires[i.to_u64()].load } else { Load { unit: .Hits, rate: -1.0 } } }
+
+test "traffic can be followed from the Internet to the reader of a topic" {
+    let n = build_net(example(), invented())
+    let nlb = "b:k8s-gateways-web"
+    assert load_between(n, "internet", "h:site0.example.com").rate == 40.0
+    // The balancer counts bytes, the gateway behind it counts requests.
+    let front = load_between(n, nlb, "g:web")
+    assert front.rate == 1000.0 && front.bps == 90.0e6 && front.bad == 0.02
+    assert load_between(n, "g:web", "s:shop-api").bps == 80.0e6
+    let written = load_between(n, "s:shop-api", "t:orders")
+    // 1,000 messages of 10 kB, of which a quarter is left on the wire.
+    assert written.unit == .Messages && written.rate == 1000.0 && written.bps == 20.0e6
+    // A reader counts no sizes, so it takes the size from the writer.
+    assert load_between(n, "t:orders", "r:prices").bps == 20.0e6
+    assert load_between(n, "bus", "n:nat-0a1b2c3d4e5f").rate == 12.0 && load_between(n, "n:nat-0a1b2c3d4e5f", "internet").bps == 5.0e6
+}
+
+test "sites that are not named go into one station with the rest of the traffic" {
+    let n = build_net(example(), invented())
+    // Nine sites have a name: 40 down to 32 hits a second.
+    let rest = load_between(n, "h:other web", "b:k8s-gateways-web")
+    assert (rest.rate - (1000.0 - 324.0)).abs() < 0.001
+    assert n.find("h:site9.example.com") is .None
+}
+
+test "the Internet carries what the balancers count, not only the answers in the log" {
+    let n = build_net(example(), invented())
+    // The log knows 60 Mbps of answers, the balancer 90 Mbps in all.
+    assert load_between(n, "internet", "h:other web").bps == 51.0e6
+    // No balancer of the partners is known, so their gateway's own 5 Mbps count.
+    assert (n.stations[(n.find("internet") ?? 0).to_u64()].load.bps - 95.0e6).abs() < 1.0
+}
+
+test "a topic that every pod reads says so" {
+    let n = build_net(example(), invented())
+    assert n.copies(wire_between(n, "t:price_change", "r:shop-api") ?? 0) is .Some(text) && text.contains("about 100 times")
+    assert n.copies(wire_between(n, "t:orders", "r:prices") ?? 0) is .None
+}
+
+test "no station lies over another, and all lie inside the picture" {
+    let n = build_net(example(), invented())
+    for i in 0..n.stations.len() {
+        let a = n.stations[i].at
+        assert a.w > 0.0 && a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= n.w && a.y + a.h <= n.h
+        for j in i + 1..n.stations.len() {
+            let b = n.stations[j].at
+            assert a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+        }
+    }
+}
+
+test "an empty network can be built and drawn" {
+    let app = App.new(example())
+    app.take(Board { version: 1 })
+    let b = Bench.new(move app)
+    b.send(.Tick { now_ns: 0 })
+    assert b.app.live.net.wires.is_empty()
+}
+
+test "more traffic moves faster and closer together, and is wider for more bits" {
+    let (slow, wide) = march(1.0)
+    let (fast, close) = march(1000.0)
+    assert fast > slow && close < wide
+    assert width_of(1.0e8) > width_of(1.0e6) && width_of(1.0e6) > width_of(1.0e4)
+    // A small change of the rate leaves the dots where they are.
+    assert march(1200.0) == march(1300.0)
+}
+
+test "the dots keep their distance and move towards the end of the wire" {
+    let way = straight(0.0, 0.0, 100.0, 0.0)
+    let now = way.dots(5.0, 30.0)
+    let next = way.dots(9.0, 30.0)
+    assert now.len() == 4
+    for i in 0..4 { assert (now[i].0 - (5.0 + 30.0 * i.to_f32())).abs() < 0.2 && next[i].0 > now[i].0 }
+}
+
+test "numbers are short, and never say more than was counted" {
+    assert bps_text(99.4e6) == "99 Mbps" && bps_text(1.12e9) == "1.1 Gbps" && bps_text(0.0) == "0 bps"
+    assert rate_text(1405.4) == "1,405" && rate_text(2.34) == "2.3" && rate_text(0.04) == "0.04" && rate_text(0.001) == "<0.01"
+    assert (Load { unit: .Messages, rate: 5.0 }).bps_words() == "size not known"
+}
+
+test "each failure doubles the wait, and a success ends that" {
+    let h = Health { asked_s: 1000 }
+    assert h.next_s(.Doors) == 1060
+    h.fails = 2
+    assert h.next_s(.Doors) == 1240
+    h.fails = 20
+    assert h.next_s(.Doors) == 1900
+}
+
+test "the bar names the source that did not answer" {
+    let health = [Health { asked_s: 90, good_s: 90 } for _ in sources()]
+    let live = Live { hover_at: (0.0, 0.0), health, today_s: 100 }
+    assert live.health_words(example().asks()).0
+    live.health[Source.Topics.ix()].why = "no answer in time"
+    let (good, words) = live.health_words(example().asks())
+    assert !good && words == "No answer: Kafka topics"
+}
+
+/// The app in a window without a screen.
+struct Bench { app: App, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+fn Bench.new(move app: App) -> Bench {
+    let b = Bench { app: move app, scene: ui.Scene.new<Msg>(START_W, START_H), shell: ui.FakeShell {} }
+    b.send(.Tick { now_ns: 0 })
+    b
+}
+
+fn Bench.send(mut b: Bench, input: ui.Input) {
+    b.scene.input_with(mut b.app, input, draw, on)
+    let _ = b.scene.step_with(b.app, mut b.shell, ui.OutlineText {}, draw)
+}
+
+fn traffic_bench() -> Bench {
+    let app = App.new(example())
+    app.take(Board { version: 1, readings: invented() })
+    Bench.new(move app)
+}
+
+/// The middle of a station in the window.
+fn Bench.station(b: Bench, key: str) -> (f32, f32) {
+    let port = Port { w: START_W, h: START_H - BAR_H }
+    let r = b.app.live.net.stations[(b.app.live.net.find(key) ?? 0).to_u64()].at
+    let (x, y) = b.app.live.cam_in(port).to_screen(port, r.x + r.w / 2.0, r.y + r.h / 2.0)
+    (x, y + BAR_H)
+}
+
+fn Bench.click(mut b: Bench, x: f32, y: f32) {
+    b.send(.Down { x, y })
+    b.send(.Up { x, y })
+}
+
+test "a click on a station opens its details, also while the panel is open, and Escape closes them" {
+    let b = traffic_bench()
+    let (x, y) = b.station("g:web")
+    b.click(x, y)
+    assert b.app.live.sel == .Station { ix: b.app.live.net.find("g:web") ?? 0 }
+    // The panel is now on the other side; the rest of the map still answers.
+    let (x2, y2) = b.station("b:k8s-gateways-web")
+    b.click(x2, y2)
+    assert b.app.live.sel == .Station { ix: b.app.live.net.find("b:k8s-gateways-web") ?? 0 }
+    b.send(.Key { key: .Escape })
+    assert b.app.live.sel == .Nothing
+}
+
+test "a click on a wire selects the wire" {
+    let b = traffic_bench()
+    let (x, y) = b.station("b:k8s-gateways-web")
+    let (x2, y2) = b.station("g:web")
+    // Half-way between the two boxes.
+    let k = b.app.live.net.fit(Port { w: START_W, h: START_H - BAR_H }).scale(Port { w: START_W, h: START_H - BAR_H })
+    b.click(((x + 73.0 * k) + (x2 - 68.0 * k)) / 2.0, (y + y2) / 2.0)
+    assert b.app.live.sel is .Wire { ix } && b.app.live.net.wires[ix.to_u64()].a == (b.app.live.net.find("b:k8s-gateways-web") ?? 0)
+}
+
+test "the traffic can be moved and zoomed, and ⌘0 shows all of it again" {
+    let b = traffic_bench()
+    let (x, y) = b.station("g:web")
+    b.send(.Wheel { x, y, dy: -40.0 })
+    let (x2, y2) = b.station("g:web")
+    assert b.app.live.cam is .Some(_) && std.f32.hypot(x2 - x, y2 - y) < 0.5
+    b.send(.Down { x: 700.0, y: 60.0 })
+    b.send(.Move { x: 760.0, y: 60.0 })
+    b.send(.Up { x: 760.0, y: 60.0 })
+    assert (b.station("g:web").0 - x2 - 60.0).abs() < 0.5 && b.app.live.sel == .Nothing
+    b.app.live.update(.Fit)
+    assert b.app.live.cam is .None
+}
+
+test "a selection survives new numbers, and goes with its station" {
+    let b = traffic_bench()
+    b.app.live.update(.Pick { at: .Station { ix: b.app.live.net.find("t:orders") ?? 0 } })
+    let next = invented()
+    next.sites = []
+    b.app.take(Board { version: 2, readings: next.clone() })
+    assert b.app.live.sel is .Station { ix } && b.app.live.net.stations[ix.to_u64()].key == "t:orders"
+    next.lanes = []
+    next.side_lanes = []
+    b.app.take(Board { version: 3, readings: move next })
+    assert b.app.live.sel == .Nothing
+}
+
+test "every selection of the traffic draws" {
+    let b = traffic_bench()
+    for i in 0..b.app.live.net.stations.len() {
+        b.app.live.update(.Pick { at: .Station { ix: i.to_u32() } })
+        b.send(.Tick { now_ns: 0 })
+    }
+    for at in [Spot.Wire { ix: 0 }, .Sources, .Nothing] {
+        b.app.live.update(.Pick { at })
+        b.send(.Tick { now_ns: 0 })
+    }
+    assert b.app.live.sel == .Nothing
+}
+
+/// Handles one message as the window does, and tells how many messages it put on the clock.
+fn step(mut a: App, move m: Msg) -> u64 needs { News, std.sys.Clock } { on_window(mut a, move m, ui.Cmds.new<Msg>()).len() }
+
+test "each picture orders the next one, and only one" {
+    let app = App.new(example())
+    let board = std.sync.Shared.new_mutex<Board>(Board { version: 1, readings: invented() })
+    provide { BoardNews(board), std.sys.Host } {
+        assert step(mut app, .Frame) == 1
+        assert app.live.net.wires.len() > 0
+        // A click between two pictures must not start a second series of them.
+        assert step(mut app, .Fit) == 0
+        assert step(mut app, .Frame) == 1
+    }
+    std.sync.Shared.release_mutex(move board)
+}
+
+test "rows go into the bucket whose tables have the longest name in common" {
+    let n = build_net(example(), invented())
+    let orders = load_between(n, "r:flink: Orders", "d:shop-orders")
+    // Two tables of one bucket, on one wire.
+    assert orders.unit == .Rows && orders.rate == 150.0 && orders.bps == 9.0e6
+    assert load_between(n, "r:flink: Orders", "d:shop-orders-eu").rate == 7.0
+    let bucket = n.stations[(n.find("d:shop-orders") ?? 0).to_u64()].facts.clone()
+    assert bucket.contains(("Holds", "2.0 TB in 1,500 objects")) && bucket.contains(("Grows each day by", "5.0 GB"))
+}
+
+test "checkpoints have a volume and no rate, and database rows a rate and no volume" {
+    let n = build_net(example(), invented())
+    let kept = load_between(n, "r:flink: Orders", "d:shop-checkpoints")
+    assert kept.rate == 0.0 && kept.bps == 8.0e4
+    let rows = load_between(n, "r:flink: Orders", "d:Stock")
+    assert rows.rate == 33.0 && rows.bps_words() == "size not known"
+}
+
+test "a table without a bucket in the settings is left out" {
+    let r = invented()
+    r.deposits = [Deposit { service: "flink: Orders", to: .Table, name: "unheard_of", rate: 5.0, bps: 5.0 }]
+    let n = build_net(example(), r)
+    for t in n.stations { assert t.kind != .Store }
+}
+
+test "a job keeps its bucket when no message moves, and when its name ends in a number" {
+    let r = invented()
+    r.deposits = [
+        Deposit { service: "flink: Returns-2", to: .Table, name: "sales_orders", rate: 5.0, bps: 5.0 }
+        Deposit { service: "flink: Stopped", to: .Table, name: "sales_orders", rate: 0.0, bps: 0.0 }
+    ]
+    let n = build_net(example(), r)
+    assert load_between(n, "r:flink: Returns", "d:shop-orders").rate == 5.0
+    assert n.find("r:flink: Stopped") is .None
+}
+
+test "without an access log, the Internet still gets what the load balancers count" {
+    let r = invented()
+    r.sites = []
+    let n = build_net(example(), r)
+    assert load_between(n, "internet", "b:k8s-gateways-web").bps == 90.0e6
+    assert n.stations[0].load.bps >= 90.0e6 && n.stations[0].load.rate == 1500.0
+}
+
+test "a press on a station that is gone selects nothing" {
+    let l = Live.new()
+    l.net = build_net(example(), invented())
+    let last = (l.net.stations.len() - 1).to_u32()
+    l.update(.Press { at: .Station { ix: last }, x: 0.0, y: 0.0, cam: Cam { x: 0.0, y: 0.0, span: 1.0 } })
+    l.take(example(), Board {})
+    l.update(.Release)
+    assert l.sel == .Nothing
+}
+
+test "the names in the path of a counter are found by the shape of the path" {
+    let c = counter_in("shop.SERVICE.sent.TOPIC.count", "sumSeries(shop.basket.sent.orders.count),0)") ?? Counter {}
+    assert c.service == "basket" && c.topic == "orders"
+    assert counter_in("shop.SERVICE.sent.TOPIC.count", "shop.basket.read.orders.count") is .None
+    assert counter_in("shop.SERVICE.sent.TOPIC.count", "shop.basket.orders.count") is .None
+    assert path_of("shop.SERVICE.sent.CLASS.TOPIC.count", Counter { service: "basket", topic: "{a,b}" }) == "shop.basket.sent.*.{a,b}.count"
+    assert up_to("shop.SERVICE.sent.TOPIC.count", "TOPIC", Counter { service: "basket" }) == "shop.basket.sent.*"
+}
+
+test "every door has a place of its own, inside the picture" {
+    let p = example()
+    p.inner_doors = [InnerDoor { piece: "kafka-$i", name: "kafka $i", note: "", kafka: true } for i in 0..3]
+    for i in 0..9 { p.inner_doors.push(InnerDoor { piece: "inner-$i", name: "inner $i", note: "" }) }
+    let r = invented()
+    for i in 0..3 { r.doors.push(door(.Classic, "kafka-$i", 1.0e6, 1.0)) }
+    for i in 0..9 { r.doors.push(door(.Classic, "inner-$i", 1.0e6, 1.0)) }
+    for i in 0..4 { r.doors.push(door(.Nat, "nat-$i", 1.0e6, 1.0)) }
+    let n = build_net(p, r)
+    for i in 0..n.stations.len() {
+        let a = n.stations[i].at
+        assert a.y + a.h <= n.h
+        for j in 0..i { assert !(n.stations[j].at.x == a.x && n.stations[j].at.y == a.y) }
+    }
+}
+
+test "a quiet job keeps its name when it fills a bucket" {
+    let r = invented()
+    for i in 0..40 { r.lanes.push(lane("busy$i", "orders", false, 500.0 + i.to_f64(), 0.0)) }
+    assert build_net(example(), r).find("r:flink: Orders") is .Some(_)
+}
+
+/// CloudWatch as it answers about buckets: the newest day is the last value, and the third is missing.
+layer FakeS3: Grafana {
+    fn ask(_path: str) -> str fails { Refused } { fail Refused { why: "not in this test" } }
+    fn post_form(_path: str, _form: str, _patience_s: u64) -> str fails { Refused } { fail Refused { why: "not in this test" } }
+    fn post_json(_path: str, body: str) -> str fails { Refused } {
+        assert body.contains("shop-orders-eu") && body.contains("shop-checkpoints") && body.contains("86400")
+        let of = "\"labels\":{\"BucketName\":\"shop-orders\"}"
+        "{\"results\":{\"size\":{\"frames\":[{\"schema\":{\"fields\":[{},{$of}]},\"data\":{\"values\":[[86400000,172800000,345600000],[100,150,250]]}}]},\"count\":{\"frames\":[{\"schema\":{\"fields\":[{},{$of}]},\"data\":{\"values\":[[86400000,172800000,345600000],[7,8,9]]}}]}}}"
+    }
+}
+
+test "the size of a bucket is that of its newest day, and it grows by the mean of the days before" {
+    let r = Readings {}
+    provide { std.sys.Host } { provide { FakeS3 } { read_buckets(example(), mut r)? } }
+    let found = [b.clone() for b in r.buckets if b.name == "shop-orders"]
+    assert found.len() == 1 && found[0].bytes == 250.0 && found[0].objects == 9.0 && found[0].grows == 50.0
+}
+
+test "only the sources that the settings name are asked" {
+    let p = example()
+    assert p.asks().len() == sources().len()
+    p.loki = ""
+    p.stores = []
+    p.checkpoints = .None
+    let asks = p.asks()
+    assert asks.len() == sources().len() - 2 && !asks.contains(.Sites) && !asks.contains(.Buckets)
+    assert (Place { title: "", grafana: "" }).asks().is_empty()
+}
+
+test "the settings and the readings of the demo can be read and drawn" {
+    provide { std.sys.Host } {
+        let app = App.new(read_place("demo/place.json")?)
+        assert app.place.asks().is_empty()
+        app.take(just_read(read_readings("demo/readings.json") ?? Readings {}))
+        assert app.live.net.find("internet") is .Some(_) && app.live.net.wires.len() > 40
+        let stores = [t.name.clone() for t in app.live.net.stations if t.kind == .Store]
+        assert stores.len() >= 4
+    }
+}
+
+test "the options of the command line" {
+    let none: Vec<str> = []
+    assert read_args(none).place == "place.json" && read_args(["--demo"]).place == "demo/place.json"
+    let a = read_args(["--place", "x.json", "--shot", "a.png", "at=internet"])
+    assert a.place == "x.json" && a.shot == "a.png" && a.steps == ["at=internet"] && !a.help
+    assert read_args(["--prob"]).help
+}

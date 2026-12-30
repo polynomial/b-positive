@@ -1,0 +1,125 @@
+/// Asks Grafana. `curl` makes the request, because Blood's own TLS is not ready for real use, and
+/// the token goes to it over a pipe, so that it never shows in the list of processes.
+namespace monitor
+
+/// An answer that did not come, in words for the screen. They never hold the token.
+@derive(Show)
+pub struct Refused { why: str }
+
+pub service Grafana {
+    fn ask(path: str) -> str fails { Refused };
+    /// Gives up after `patience_s` seconds.
+    fn post_form(path: str, form: str, patience_s: u64) -> str fails { Refused };
+    fn post_json(path: str, body: str) -> str fails { Refused };
+}
+
+/// Once the window is closed (`closing` on the board) it asks nothing more.
+pub layer Curl(token: str, address: str, board: view std.sync.Shared<std.sync.Mutex<Board>>): Grafana needs { std.sys.Process } {
+    fn ask(path: str) -> str fails { Refused } { still_open(board)?; curl(token, "$address$path", [], PATIENCE_S)? }
+    fn post_form(path: str, form: str, patience_s: u64) -> str fails { Refused } { still_open(board)?; curl(token, "$address$path", [("data-binary", form.clone())], patience_s)? }
+    fn post_json(path: str, body: str) -> str fails { Refused } { still_open(board)?; curl(token, "$address$path", [("header", "Content-Type: application/json"), ("data-binary", body.clone())], PATIENCE_S)? }
+}
+
+/// Why the token may not go to this address, if it may not. Without TLS anybody on the way can read
+/// it, so `http` is only for this computer, such as the end of a port-forward or a tunnel.
+pub fn unsafe_address(address: str) -> Option<str> {
+    if address.contains("@") { return .Some("the address of Grafana may not hold a login") }
+    if address.starts_with("https://") { return .None }
+    let host = match (try std.text.strip_prefix(address, "http://")).ok() { .Some(rest) => host_of(rest), .None => "" }
+    let here: Vec<str> = ["localhost", "127.0.0.1", "[::1]", "host.docker.internal"]
+    if here.contains(host) { return .None }
+    .Some("the address of Grafana has to begin with https://, or be http://localhost, because the token goes there")
+}
+
+/// "[::1]" of "[::1]:3000/grafana".
+fn host_of(rest: str) -> str {
+    let end: u64 = 0
+    let inside = rest.starts_with("[")
+    while end < rest.len() {
+        let c = rest[end..end + 1]
+        if c == "/" || c == "?" || c == "#" || (c == ":" && !inside) { break }
+        if c == "]" { inside = false }
+        end += 1
+    }
+    rest[0..end].clone()
+}
+
+fn still_open(board: std.sync.Shared<std.sync.Mutex<Board>>) fails { Refused } {
+    if board.with_mutex({ mut b => b.closing }) { fail Refused { why: "the window is closed" } }
+}
+
+/// Seconds to wait for an answer. All of them come within three when Grafana is well.
+pub const PATIENCE_S: u64 = 20
+
+fn curl(token: str, url: str, more: Vec<(str, str)>, patience_s: u64) -> str needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("curl")
+    // -q leaves out the user's own settings, and -K - reads ours from the pipe.
+    for word in ["-q", "-sS", "--fail", "--compressed", "--proto", "=http,https", "--max-time", "$patience_s", "-K", "-"] { std.sys.arg(mut cmd, word) }
+    std.sys.timeout(mut cmd, (patience_s + 5) * 1_000_000_000)
+    let settings = curl_line("url", url)
+    settings.push(curl_line("header", "Authorization: Bearer $token"))
+    for (key, value) in more { settings.push(curl_line(key, value)) }
+    let heard = false
+    let out = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        // A write to a curl that gave up already fails, and its message then says why.
+        heard = try { child.write_all(std.bytes.of_str(settings))?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.PipeChild.close(move child)?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "curl did not run: $kind" } }
+    if heard && out.status is .Code { code } && code == 0 { return out.stdout }
+    fail Refused { why: curl_reason(out.stderr) }
+}
+
+/// One line of a curl settings file.
+fn curl_line(key: str, value: str) -> str { "$key = \"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")}\"\n" }
+
+/// What curl said, as one short line.
+fn curl_reason(said: str) -> str {
+    if said.contains("(28)") { return "no answer in time" }
+    if said.contains("error: 401") || said.contains("error: 403") { return "Grafana refused the token" }
+    let line = (try said.split_once("\n")).ok()
+    let first = match line { .Some(pair) => pair.before.clone(), .None => said.clone() }
+    if first == "" { "curl stopped without a message" } else { clip_text(first.replace("curl: ", ""), 120) }
+}
+
+/// Text for a form or an address.
+pub fn url_text(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if plain {
+            out.push(text[i..i + 1])
+        } else {
+            let high = (b / 16u8).to_u64()
+            let low = (b % 16u8).to_u64()
+            out.push("%${hex[high..high + 1]}${hex[low..low + 1]}")
+        }
+    }
+    out
+}
+
+/// The token: from the environment, or else from the `GRAFANA_TOKEN=` line of the first of `files`
+/// that has one.
+pub fn find_token(files: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    if (try std.os.env("GRAFANA_TOKEN")).ok() is .Some(token) && token != "" { return token.clone() }
+    let home = (try std.os.env("HOME")).ok() ?? ""
+    for file in files {
+        let path = if file.starts_with("~/") { std.path.join(home, file[2..file.len()].clone()) } else { file.clone() }
+        let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { continue }
+        if token_in(text) is .Some(token) { return token.clone() }
+    }
+    fail Refused { why: if files.is_empty() { "No GRAFANA_TOKEN in the environment" } else { "No GRAFANA_TOKEN in the environment or in ${std.text.join(files, ", ")}" } }
+}
+
+fn token_in(text: str) -> Option<str> {
+    for raw in text.lines() {
+        let line = raw.trim().replace("export ", "")
+        let .Some(pair) = (try line.split_once("=")).ok() else { continue }
+        if pair.before.trim() != "GRAFANA_TOKEN" { continue }
+        let value = pair.after.trim().replace("\"", "").replace("'", "")
+        if value != "" { return .Some(value) }
+    }
+    .None
+}

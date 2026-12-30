@@ -1,0 +1,163 @@
+/// The load balancers, CloudFront and the NAT gateways: Grafana passes the questions to CloudWatch.
+namespace monitor
+
+/// One CloudWatch metric to ask for, and what it means for a `Door`.
+struct Wanted { kind: DoorKind, space: str, metric: str, dims: str, name_in: str, average: bool, field: DoorField }
+
+@derive(Copy)
+enum DoorField { Hits, Bps, InBps, Conns, Open, Bad }
+
+const SECONDS: f64 = 60.0
+
+fn wanted() -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    for (kind, metric, field) in [
+        (DoorKind.Network, "ProcessedBytes", DoorField.Bps), (.Network, "NewFlowCount", .Conns), (.Network, "ActiveFlowCount", .Open)
+        (.App, "RequestCount", .Hits), (.App, "ProcessedBytes", .Bps), (.App, "NewConnectionCount", .Conns)
+        // These listen for TCP, where a "request" is a connection.
+        (.Classic, "RequestCount", .Conns), (.Classic, "EstimatedProcessedBytes", .Bps)
+        (.Nat, "BytesOutToDestination", .Bps), (.Nat, "BytesInFromDestination", .InBps), (.Nat, "ConnectionAttemptCount", .Conns), (.Nat, "ActiveConnectionCount", .Open)
+        (.Cdn, "Requests", .Hits), (.Cdn, "BytesDownloaded", .Bps), (.Cdn, "BytesUploaded", .InBps), (.Cdn, "5xxErrorRate", .Bad)
+    ] {
+        let (space, dim) = match kind {
+            .Network => ("AWS/NetworkELB", "LoadBalancer")
+            .App => ("AWS/ApplicationELB", "LoadBalancer")
+            .Classic => ("AWS/ELB", "LoadBalancerName")
+            .Nat => ("AWS/NATGateway", "NatGatewayId")
+            .Cdn => ("AWS/CloudFront", "DistributionId")
+        }
+        let dims = if kind == .Cdn { "{\"DistributionId\":[\"*\"],\"Region\":[\"Global\"]}" } else { "{\"$dim\":[\"*\"]}" }
+        let average = field is .Open || field is .Bad
+        out.push(Wanted { kind, space, metric: metric.clone(), dims, name_in: dim, average, field })
+    }
+    out
+}
+
+@derive(std.Json)
+struct CwField { labels: Option<Map<str, str>> = .None }
+@derive(std.Json)
+struct CwSchema { fields: Vec<CwField> }
+@derive(std.Json)
+struct CwData { values: Vec<Vec<Option<f64>>> }
+@derive(std.Json)
+struct CwFrame { schema: CwSchema, data: CwData }
+@derive(std.Json)
+struct CwResult { frames: Vec<CwFrame> = [], error: Option<str> = .None }
+@derive(std.Json)
+struct CwAnswer { results: Map<str, CwResult> }
+
+/// CloudWatch fills in the last minutes late, CloudFront later than the others.
+const LATE_S: f64 = 150.0
+const CDN_LATE_S: f64 = 240.0
+/// Each number is the mean of this many whole minutes.
+const MINUTES: f64 = 3.0
+
+pub fn read_doors(p: Place, mut r: Readings) needs { Grafana, std.sys.Clock } fails { Refused } {
+    let all = wanted()
+    let queries: Vec<str> = []
+    for i in 0..all.len() {
+        let w: view Wanted = all[i]
+        let statistic = if w.average { "Average" } else { "Sum" }
+        queries.push("{\"refId\":\"q$i\",\"datasource\":{\"type\":\"cloudwatch\",\"uid\":\"${p.cloudwatch}\"},\"type\":\"timeSeriesQuery\",\"queryMode\":\"Metrics\",\"metricQueryType\":0,\"metricEditorMode\":0,\"region\":\"${if w.kind == .Cdn { "us-east-1" } else { p.aws_region }}\",\"namespace\":\"${w.space}\",\"metricName\":\"${w.metric}\",\"dimensions\":${w.dims},\"statistic\":\"$statistic\",\"period\":\"60\",\"matchExact\":true,\"id\":\"\",\"expression\":\"\",\"label\":\"\"}")
+    }
+    let text = Grafana.post_json(CLOUDWATCH, "{\"queries\":[${std.text.join(queries, ",")}],\"from\":\"now-12m\",\"to\":\"now\"}")?
+    let answer = try { std.json.decode<CwAnswer>(text)? } catch { e => fail unreadable("CloudWatch", e) }
+    let now_s = std.time.wall_ns().to_f64() / 1.0e9
+    let doors: Vec<Door> = []
+    for i in 0..all.len() {
+        let w: view Wanted = all[i]
+        let .Some(result) = answer.results.get_view_str("q$i") else { continue }
+        if result.error is .Some(why) { fail Refused { why: clip_text("CloudWatch, ${w.metric}: $why", 120) } }
+        let end_s = std.num.min(now_s - (if w.kind == .Cdn { CDN_LATE_S } else { LATE_S }), newest_s(result.frames))
+        for f in result.frames {
+            let labels = door_labels(f)
+            let name = label(labels, w.name_in)
+            if name == "" || f.data.values.len() < 2 { continue }
+            let per_minute = settled(f.data.values[0], f.data.values[1], end_s, w.average)
+            let at = door_at(mut doors, w.kind, name)
+            match w.field {
+                .Hits => { doors[at].hits = per_minute / SECONDS }
+                .Bps => { doors[at].bps = per_minute * 8.0 / SECONDS }
+                .InBps => { doors[at].in_bps = per_minute * 8.0 / SECONDS }
+                .Conns => { doors[at].conns = per_minute / SECONDS }
+                .Open => { doors[at].open = per_minute }
+                .Bad => { doors[at].bad = per_minute / 100.0 }
+            }
+        }
+    }
+    r.doors = move doors
+}
+
+/// The start of the newest minute that any door has for a metric. Some metrics come minutes later
+/// than others, and a minute that is still missing for all of them must not count as a quiet one.
+fn newest_s(frames: Vec<CwFrame>) -> f64 {
+    let newest: f64 = 0.0
+    for f in frames {
+        if f.data.values.len() < 2 { continue }
+        for i in 0..std.num.min(f.data.values[0].len(), f.data.values[1].len()) {
+            if f.data.values[1][i] is .Some(_) { newest = std.num.max(newest, (f.data.values[0][i] ?? continue) / 1000.0) }
+        }
+    }
+    newest
+}
+
+fn door_labels(f: CwFrame) -> Map<str, str> {
+    let last = f.schema.fields.len()
+    if last == 0 { return Map.new() }
+    f.schema.fields[last - 1].labels.clone() ?? Map.new()
+}
+
+fn door_at(mut doors: Vec<Door>, kind: DoorKind, name: str) -> u64 {
+    for i in 0..doors.len() { if doors[i].kind == kind && doors[i].name == name { return i } }
+    doors.push(Door { kind, name: name.clone(), hits: 0.0, bps: 0.0, in_bps: 0.0, conns: 0.0, open: 0.0, bad: 0.0 })
+    doors.len() - 1
+}
+
+/// The mean of the last `MINUTES` minutes that began before `end_s`. A minute without a point had
+/// nothing to count, so it is a zero in a sum, and is left out of an average.
+fn settled(times_ms: Vec<Option<f64>>, values: Vec<Option<f64>>, end_s: f64, average: bool) -> f64 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for i in 0..std.num.min(times_ms.len(), values.len()) {
+        let at = (times_ms[i] ?? continue) / 1000.0
+        if at > end_s || at <= end_s - MINUTES * SECONDS { continue }
+        sum += values[i] ?? continue
+        n += 1.0
+    }
+    if !average { sum / MINUTES } else if n == 0.0 { 0.0 } else { sum / n }
+}
+
+/// What each bucket holds, from the numbers that S3 leaves in CloudWatch once a day.
+pub fn read_buckets(p: Place, mut r: Readings) needs { Grafana } fails { Refused } {
+    let names = "[${std.text.join(["\"$b\"" for b in p.buckets()], ",")}]"
+    let queries: Vec<str> = []
+    for (id, metric, storage) in [("size", "BucketSizeBytes", "*"), ("count", "NumberOfObjects", "AllStorageTypes")] {
+        queries.push("{\"refId\":\"$id\",\"datasource\":{\"type\":\"cloudwatch\",\"uid\":\"${p.cloudwatch}\"},\"type\":\"timeSeriesQuery\",\"queryMode\":\"Metrics\",\"metricQueryType\":0,\"metricEditorMode\":0,\"region\":\"${p.aws_region}\",\"namespace\":\"AWS/S3\",\"metricName\":\"$metric\",\"dimensions\":{\"BucketName\":$names,\"StorageType\":[\"$storage\"]},\"statistic\":\"Average\",\"period\":\"86400\",\"matchExact\":true,\"id\":\"\",\"expression\":\"\",\"label\":\"\"}")
+    }
+    let text = Grafana.post_json(CLOUDWATCH, "{\"queries\":[${std.text.join(queries, ",")}],\"from\":\"now-6d\",\"to\":\"now\"}")?
+    let answer = try { std.json.decode<CwAnswer>(text)? } catch { e => fail unreadable("CloudWatch", e) }
+    let buckets: Vec<Bucket> = [Bucket { name: b.clone(), bytes: 0.0, objects: 0.0, grows: 0.0 } for b in p.buckets()]
+    for id in ["size", "count"] {
+        let .Some(result) = answer.results.get_view_str(id) else { continue }
+        if result.error is .Some(why) { fail Refused { why: clip_text("CloudWatch, buckets: $why", 120) } }
+        for f in result.frames {
+            if f.data.values.len() < 2 { continue }
+            // A day can be missing, so each number goes with its own time.
+            let days: Vec<(f64, f64)> = []
+            for i in 0..std.num.min(f.data.values[0].len(), f.data.values[1].len()) { days.push(((f.data.values[0][i] ?? continue) / 86_400_000.0, f.data.values[1][i] ?? continue)) }
+            if days.is_empty() { continue }
+            let (first, before) = days[0]
+            let (last, now) = days[days.len() - 1]
+            let name = label(door_labels(f), "BucketName")
+            for i in 0..buckets.len() {
+                if buckets[i].name != name { continue }
+                // Each storage class of a bucket is a line of its own.
+                if id == "count" { buckets[i].objects += now } else {
+                    buckets[i].bytes += now
+                    if last > first { buckets[i].grows += (now - before) / (last - first) }
+                }
+            }
+        }
+    }
+    r.buckets = [b.clone() for b in buckets if b.bytes > 0.0]
+}
