@@ -328,9 +328,12 @@ test "each failure doubles the wait, and a success ends that" {
 test "the bar names the source that did not answer" {
     let health = [Health { asked_s: 90, good_s: 90 } for _ in sources()]
     let live = Live { hover_at: (0.0, 0.0), health, today_s: 100 }
-    assert live.health_words(example().asks()).0
+    live.gaps = ["what couriers writes to numbered topics"]
+    assert live.health_words(example()).0
+    live.gaps.push("the topics that basket writes by now")
+    assert live.health_words(example()) == (false, "Live, but 2 things are not known")
     live.health[Source.Topics.ix()].why = "no answer in time"
-    let (good, words) = live.health_words(example().asks())
+    let (good, words) = live.health_words(example())
     assert !good && words == "No answer: Kafka topics"
 }
 

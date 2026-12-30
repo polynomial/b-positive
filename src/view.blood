@@ -56,7 +56,7 @@ fn draw_bar(s: App, mut v: ui.View<Msg>) {
         v.spacer("push", .Fill, .Fixed { pt: 1.0 })
         let press = pressable(mut v)
         v.row("health", ui.Box { style: press, w: .Fixed { pt: 330.0 }, gap: 7.0, align: .Center }) { mut v =>
-            let (good, words) = if s.demo { (true, "Demo: every number is invented") } else { s.live.health_words(s.place.asks()) }
+            let (good, words) = if s.demo { (true, "Demo: every number is invented") } else { s.live.health_words(s.place) }
             let ok = rgb(if good { 0x4aa564 } else { 0xfbb315 })
             swatch(mut v, ok)
             let soft = soft_style(mut v)
@@ -66,8 +66,10 @@ fn draw_bar(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// Whether every source answered, and one line about it.
-pub fn Live.health_words(l: Live, asks: Vec<Source>) -> (bool, str) {
+/// Whether every source answered in full, and one line about it. The numbered topics of
+/// `many_topics` are never known, so they alone do not count as a fault.
+pub fn Live.health_words(l: Live, p: Place) -> (bool, str) {
+    let asks = p.asks()
     if l.trouble != "" { return (false, l.trouble.clone()) }
     let asked: u64 = 0
     let oldest = l.today_s
@@ -80,6 +82,7 @@ pub fn Live.health_words(l: Live, asks: Vec<Source>) -> (bool, str) {
     }
     let n = asks.len()
     if asked < n { return (failed.is_empty(), "Reading Grafana: $asked of $n sources") }
+    if failed.is_empty() && l.gaps.len() > p.counters.many_topics.len() { return (false, "Live, but ${l.gaps.len()} things are not known") }
     if failed.is_empty() { return (true, "Live from Grafana, oldest number read ${age_text(l.today_s - oldest)}") }
     (false, "No answer: ${std.text.join(failed, ", ")}")
 }
